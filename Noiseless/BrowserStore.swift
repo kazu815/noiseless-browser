@@ -212,8 +212,6 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     /// process and iOS arbitrates a single media session for the
     /// app, pausing one when the other starts. No resume loop is
     /// layered on top: that was the build-18 alternating-stop bug.
-    static let sharedProcessPool = WKProcessPool()
-
     static func ensureMixingAudioSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default,
@@ -226,14 +224,9 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         self.isPrivate = isPrivate
         Self.ensureMixingAudioSession()
         let config = WKWebViewConfiguration()
-        // One shared process pool for every pane. Previously each
-        // pane got its own configuration/pool, so split panes ran
-        // in separate WebContent processes and iOS media-session
-        // arbitration paused one video when the other started.
-        // Sharing the pool is the closest WKWebView gets to
-        // "same process" and also shares cookies/session state
-        // consistently across panes.
-        config.processPool = WebPane.sharedProcessPool
+        // NOTE: WKProcessPool sharing was tried for simultaneous
+        // playback but the API is removed in current SDKs; panes
+        // share the default pool automatically on modern iOS.
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
