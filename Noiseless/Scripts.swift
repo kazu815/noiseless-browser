@@ -66,8 +66,14 @@ enum Scripts {
     })();
     """
 
-    /// YouTube (web) ad handling: auto-skip, mute + fast-forward unskippable
-    /// ads, close overlay ads. Best effort; YouTube changes markup often.
+    /// YouTube (web) ad handling: auto-skip the moment the skip button
+    /// becomes usable, mute + black out + fast-forward / seek past
+    /// unskippable ads, and hide overlay / in-feed ads with CSS only.
+    /// DOM nodes are never removed: deleting player/module nodes is what
+    /// used to break the player layout and kill the skip button itself.
+    /// Best effort; YouTube serves ads from the same googlevideo hosts
+    /// as the video, so network-level blocking cannot separate them and
+    /// markup changes can still let an ad slip through briefly.
     static let youtubeGuard = """
     (function() {
       if (window.__noiselessYT) return;
@@ -76,14 +82,38 @@ enum Scripts {
       var wasMuted = null;
       var counted = false;
       var hiding = false;
+      var lastSkipClick = 0;
+      var adSince = 0;
+      var hiddenVideo = null;
+      var lastPromoScan = 0;
       function report() {
         try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:1, kind:'youtube'}); } catch(e) {}
       }
+      // Cosmetic hiding via an injected stylesheet (display:none only,
+      // nothing is detached). The ad *module* is deliberately NOT hidden:
+      // it contains the skip button we need to click.
+      function injectStyle() {
+        try {
+          if (document.getElementById('noiseless-yt-style')) return;
+          var st = document.createElement('style');
+          st.id = 'noiseless-yt-style';
+          st.textContent = [
+            '.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-text-overlay',
+            ',.ytp-ad-overlay-slot,.ytp-ad-action-interstitial',
+            ',ytd-ad-slot-renderer,ytd-banner-promo-renderer',
+            ',ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer',
+            ',ytd-companion-slot-renderer,ytd-action-companion-ad-renderer',
+            ',ytd-promoted-sparkles-web-renderer,#masthead-ad,.masthead-ad',
+            ',ytm-promoted-video-renderer,ytm-companion-slot',
+            ',ytm-promoted-sparkles-web-renderer,ad-slot-renderer',
+            ',ytm-mealbar-promo-renderer,ytm-app-promo,.app-promo',
+            '{display:none !important;}'
+          ].join('');
+          (document.head || document.documentElement).appendChild(st);
+        } catch(e) {}
+      }
       function hideAppPromo() {
         try {
-          document.querySelectorAll('ytm-app-promo, .app-promo, ytm-mealbar-promo-renderer').forEach(function(el) {
-            el.style.setProperty('display', 'none', 'important');
-          });
           var candidates = document.querySelectorAll('a, button, [role="button"]');
           candidates.forEach(function(el) {
             var t = (el.textContent || '').trim();
@@ -96,38 +126,133 @@ enum Scripts {
           });
         } catch(e) {}
       }
+      function isUsable(el) {
+        if (!el) return false;
+        try {
+          if (el.disabled) return false;
+          var s = getComputedStyle(el);
+          if (s.display === 'none' || s.visibility === 'hidden' ||
+              parseFloat(s.opacity) === 0) return false;
+          var r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        } catch(e) { return false; }
+      }
+      function findSkipButton(player) {
+        var selectors = [
+          '.ytp-skip-ad-button', '.ytp-ad-skip-button',
+          '.ytp-ad-skip-button-modern', '.ytp-ad-skip-button-container button',
+          'button.ytp-ad-skip-button-modern', '[class*="skip-ad"] button',
+          'button[class*="skip"]'
+        ];
+        // Player scope only: a document-wide search for a generic
+        // "skip" button could click unrelated page controls.
+        if (!player) return null;
+        for (var i = 0; i < selectors.length; i++) {
+          var el = player.querySelector(selectors[i]);
+          if (isUsable(el)) return el;
+        }
+        // Text fallback (markup churn): a small button inside the player
+        // whose label is exactly a skip label, in any UI language we know.
+        try {
+          var scope = player || document;
+          var btns = scope.querySelectorAll('button, [role="button"]');
+          for (var j = 0; j < btns.length; j++) {
+            var t = (btns[j].textContent || '').trim();
+            var label = (btns[j].getAttribute('aria-label') || '').trim();
+            if (/^(スキップ|広告をスキップ|Skip|Skip ad|Skip Ads|スキップする)$/i.test(t) ||
+                /skip ad|広告をスキップ/i.test(label)) {
+              if (isUsable(btns[j])) return btns[j];
+            }
+          }
+        } catch(e) {}
+        return null;
+      }
+      function clickSkip(skip) {
+        var now = Date.now();
+        if (now - lastSkipClick < 400) return;
+        lastSkipClick = now;
+        try { skip.click(); } catch(e) {}
+        // Some player builds ignore a bare click() from an isolated
+        // world; a full pointer sequence is the fallback. Firing both
+        // is harmless: after the first one lands the button is gone.
+        try {
+          ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(type) {
+            skip.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}));
+          });
+        } catch(e) {}
+      }
+      function adIsShowing(player) {
+        try {
+          if (!player) return false;
+          if (player.classList.contains('ad-showing') ||
+              player.classList.contains('ad-interrupting')) return true;
+          if (document.querySelector(
+            '.ytp-ad-player-overlay, .ytp-ad-player-overlay-instream-info,' +
+            '.ytp-ad-duration-remaining, .ytp-ad-badge, .ytp-ad-preview-container,' +
+            '.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern')) {
+            return true;
+          }
+          var ads = player.querySelector('.video-ads');
+          if (ads && ads.children.length > 0 &&
+              ads.querySelector('.ytp-ad-module, .ytp-ad-player-overlay')) return true;
+          var module = player.querySelector('.ytp-ad-module');
+          if (module && module.children.length > 0 &&
+              module.querySelector('.ytp-ad-text, .ytp-ad-skip-button,' +
+                '.ytp-skip-ad-button, .ytp-ad-preview-text')) return true;
+        } catch(e) {}
+        return false;
+      }
       function check() {
         try {
-          hideAppPromo();
+          injectStyle();
+          if (Date.now() - lastPromoScan > 1500) {
+            lastPromoScan = Date.now();
+            hideAppPromo();
+          }
           var player = document.querySelector('.html5-video-player');
           var video = document.querySelector('video');
           if (!player || !video) return;
-          var adShowing = player.classList.contains('ad-showing') ||
-            !!document.querySelector('.ytp-ad-player-overlay, .ytp-ad-module .ytp-ad-text, .ytp-ad-skip-button, .ytp-skip-ad-button');
-          var skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
-          if (skip) { skip.click(); }
+          var adShowing = adIsShowing(player);
+          var skip = adShowing ? findSkipButton(player) : null;
+          if (skip) clickSkip(skip);
           var close = document.querySelector('.ytp-ad-overlay-close-button');
-          if (close) { close.click(); }
+          if (close && isUsable(close)) { try { close.click(); } catch(e) {} }
           if (adShowing) {
+            if (!adSince) adSince = Date.now();
             if (wasMuted === null) { wasMuted = video.muted; }
             video.muted = true;
-            // Never show the ad picture: black out the video surface
-            // until the ad is gone, and jump to its end when possible.
-            if (!hiding) {
+            // Never show the ad picture: black out only the video
+            // surface (controls / skip button stay visible & tappable).
+            if (!hiding || hiddenVideo !== video) {
               hiding = true;
+              hiddenVideo = video;
               video.style.setProperty('opacity', '0', 'important');
               player.style.setProperty('background', '#000', 'important');
             }
+            // Jump to the end when the ad exposes a finite duration.
+            // Only seek when we are not already near the end, so a
+            // seek that the player rejects does not turn into a
+            // buffering loop re-seeking every tick.
             if (isFinite(video.duration) && video.duration > 0 &&
-                video.currentTime < video.duration - 0.2) {
+                video.currentTime < video.duration - 0.35) {
               try { video.currentTime = video.duration - 0.05; } catch(e) {}
             }
-            if (video.playbackRate < 8) video.playbackRate = 16;
+            if (video.playbackRate < 8) {
+              try { video.playbackRate = 16; } catch(e) {}
+            }
+            if (video.paused && !video.ended) {
+              var pr = video.play();
+              if (pr && pr.catch) pr.catch(function(){});
+            }
             if (!counted) { counted = true; report(); }
           } else {
+            adSince = 0;
             if (hiding) {
               hiding = false;
+              if (hiddenVideo) hiddenVideo.style.removeProperty('opacity');
+              hiddenVideo = null;
               video.style.removeProperty('opacity');
+              player.style.removeProperty('background');
             }
             if (wasMuted !== null) {
               video.muted = wasMuted;
@@ -143,29 +268,52 @@ enum Scripts {
           }
         } catch(e) {}
       }
-      // Class changes on the player signal ad start/end immediately;
-      // a slow interval is only a safety net.
-      var obs = new MutationObserver(check);
+      // React fast: player class changes signal ad start/end, DOM
+      // insertions bring the skip button, and video events cover the
+      // rest. A 250ms interval is only a safety net (the old 700ms
+      // poll let skippable ads sit visible noticeably longer).
+      var scheduled = false;
+      function schedule() {
+        if (scheduled) return;
+        scheduled = true;
+        setTimeout(function() { scheduled = false; check(); }, 60);
+      }
+      var obs = new MutationObserver(schedule);
       function watch() {
         var player = document.querySelector('.html5-video-player');
         if (player) {
-          obs.observe(player, {attributes: true, attributeFilter: ['class']});
+          obs.observe(player, {attributes: true, attributeFilter: ['class'],
+                               childList: true, subtree: true});
           check();
         } else {
-          setTimeout(watch, 500);
+          setTimeout(watch, 400);
         }
       }
       watch();
-      setInterval(function(){ if (!document.hidden) check(); }, 700);
+      ['play','playing','loadedmetadata','durationchange'].forEach(function(ev) {
+        document.addEventListener(ev, schedule, true);
+      });
+      setInterval(function(){ if (!document.hidden) check(); }, 250);
     })();
     """
 
-    /// Reports whether any media element is currently playing, and
-    /// keeps split-screen panes playing simultaneously: when a second
-    /// WKWebView starts audio, iOS/WebKit pauses the first pane's
-    /// video even though both are visible. If a video that was playing
-    /// gets paused without a user tap on it, resume it. A tap/click on
-    /// the player marks the pause as intentional and is respected.
+
+    /// Reports whether any media element is currently playing, tracks
+    /// playback *intent* (for foreground / stall recovery), and watches
+    /// for a video that is stuck buffering forever.
+    ///
+    /// It deliberately does NOT auto-resume a paused video. The previous
+    /// auto-resume guard caused the build-18 ping-pong: WebKit pauses
+    /// pane A when pane B starts audio, the guard resumed A, which
+    /// paused B, whose guard resumed B, and so on — and the same loop
+    /// stuttered playback whenever a game's sound effect interrupted
+    /// audio. Two WKWebViews run in separate WebContent processes and
+    /// iOS gives the app a single media session, so simultaneous
+    /// audible playback of two videos cannot be forced from JS; the
+    /// honest behaviour is to let the most recent video keep playing
+    /// and never fight the system. The only resumes left are narrow,
+    /// bounded ones: after a fullscreen exit (fullscreenGuard) and
+    /// once when returning to the foreground (native recovery).
     static let mediaWatcher = """
     (function() {
       if (window.__noiselessMedia) return;
@@ -204,10 +352,13 @@ enum Scripts {
         if (!m || m.__noiselessWatched) return;
         m.__noiselessWatched = true;
         m.__noiselessWantPlay = false;
-        m.__noiselessResumeTries = 0;
+        m.__noiselessLastTime = -1;
+        m.__noiselessLastAdvance = Date.now();
+        m.__noiselessStallKicked = 0;
+        m.__noiselessStallReported = 0;
         m.addEventListener('play', function() {
           m.__noiselessWantPlay = true;
-          m.__noiselessResumeTries = 0;
+          m.__noiselessLastAdvance = Date.now();
           update();
         });
         m.addEventListener('ended', function() {
@@ -216,24 +367,15 @@ enum Scripts {
         });
         m.addEventListener('pause', function() {
           update();
-          // Intentional pause (user tapped the player just now) or
-          // finished/hidden: leave it alone.
-          if (!m.__noiselessWantPlay || m.ended || document.hidden) return;
+          // A pause right after the user tapped the player is
+          // intentional: forget the intent so foreground recovery
+          // does not restart a video the user stopped on purpose.
+          // A system pause (other pane / other app / backgrounding)
+          // keeps the intent, but nothing here resumes it — that is
+          // what caused the alternating-stop loop.
           if (Date.now() - lastUserTap < 900) {
             m.__noiselessWantPlay = false;
-            return;
           }
-          // Paused by the system because another pane/app started
-          // audio: resume so both panes keep playing together.
-          if (m.__noiselessResumeTries >= 12) return;
-          m.__noiselessResumeTries++;
-          setTimeout(function() {
-            if (m.paused && m.__noiselessWantPlay && !document.hidden &&
-                Date.now() - lastUserTap >= 900) {
-              var pr = m.play();
-              if (pr && pr.catch) pr.catch(function(){});
-            }
-          }, 350);
         });
       }
       function scan() {
@@ -250,6 +392,46 @@ enum Scripts {
       });
       new MutationObserver(function() { scan(); })
         .observe(document.documentElement, {childList: true, subtree: true});
+      // Stall watchdog: a video that claims to be playing but whose
+      // clock has not advanced and that has no data (readyState <= 2)
+      // for a long stretch is the "一生ロード中" state seen after
+      // backgrounding. Kick it once gently; if it is still stuck,
+      // ask native code to reload (with a cooldown there). Generous
+      // thresholds so ordinary slow-network buffering is left alone.
+      setInterval(function() {
+        if (document.hidden) return;
+        try {
+          document.querySelectorAll('video').forEach(function(m) {
+            watchMedia(m);
+            var now = Date.now();
+            if (m.currentTime !== m.__noiselessLastTime) {
+              m.__noiselessLastTime = m.currentTime;
+              m.__noiselessLastAdvance = now;
+              return;
+            }
+            if (m.paused || m.ended || !m.__noiselessWantPlay ||
+                m.readyState > 2) {
+              // Not stalled right now: restart the stall clock so a
+              // long intentional pause does not count as buffering.
+              m.__noiselessLastAdvance = now;
+              return;
+            }
+            var stuckFor = now - m.__noiselessLastAdvance;
+            if (stuckFor > 10000 && now - m.__noiselessStallKicked > 15000) {
+              m.__noiselessStallKicked = now;
+              var pr = m.play();
+              if (pr && pr.catch) pr.catch(function(){});
+            }
+            if (stuckFor > 25000 && now - m.__noiselessStallReported > 90000) {
+              m.__noiselessStallReported = now;
+              try {
+                window.webkit.messageHandlers.noiseless.postMessage(
+                  {type:'stalled', time: m.currentTime || 0});
+              } catch(e) {}
+            }
+          });
+        } catch(e) {}
+      }, 4000);
       scan();
     })();
     """
@@ -336,50 +518,115 @@ enum Scripts {
     """
 
     /// Runs in the PAGE world (no native bridge is exposed there).
-    /// While split-screen is on (window.__noiselessSplit, set by native
-    /// code), element fullscreen is faked with CSS fixed positioning,
-    /// which fills the WKWebView — i.e. exactly the split pane — instead
-    /// of taking over the whole screen via native fullscreen.
+    /// While split-screen is on (window.__noiselessSplit, kept in sync
+    /// by native code both live and via a document-start user script),
+    /// element fullscreen is faked with CSS fixed positioning, which
+    /// fills the WKWebView — i.e. exactly the split pane — instead of
+    /// taking over the whole screen via native fullscreen.
+    ///
+    /// Reliability notes (split fullscreen kept failing):
+    /// - YouTube's mobile player may use webkitSetPresentationMode
+    ///   instead of requestFullscreen / webkitEnterFullscreen, so all
+    ///   three entry points are intercepted.
+    /// - A transformed/filtered ancestor becomes the containing block
+    ///   for position:fixed descendants and overflow:hidden ancestors
+    ///   clip them, so if the fixed box does not actually cover the
+    ///   viewport the element is moved to <body> for the duration and
+    ///   restored to its exact place on exit. Moving a playing video
+    ///   node does not reload it.
+    /// - document.fullscreenElement / webkitFullscreenElement report
+    ///   the fake element while active, so the player's button toggles
+    ///   exit instead of trying to enter again.
     static let fullscreenGuard = """
     (function() {
       if (window.__noiselessFS) return;
       window.__noiselessFS = true;
       var fakeEl = null;
-      var saved = null;
-      var wasPlaying = false;
+      var savedStyle = null;
+      var savedVideoStyle = undefined;
+      var savedParent = null;
+      var savedNext = null;
+      var savedOverflow = null;
+      var lastFullscreenExit = 0;
+      var lastUserTap = 0;
       var origReq = Element.prototype.requestFullscreen;
       var origWebkitReq = Element.prototype.webkitRequestFullscreen;
       var origExit = document.exitFullscreen;
       var origWebkitExit = document.webkitExitFullscreen;
       var origVideoEnter = HTMLVideoElement.prototype.webkitEnterFullscreen;
+      var origSetMode = HTMLVideoElement.prototype.webkitSetPresentationMode;
 
-      // Inline playback is the root fix: without playsinline, iOS
-      // hijacks the play button into native fullscreen (even in split
-      // view) and pauses the video when that fullscreen exits.
+      document.addEventListener('touchstart', function() { lastUserTap = Date.now(); }, true);
+      document.addEventListener('click', function() { lastUserTap = Date.now(); }, true);
+
+      // Inline playback is the root fix for the play button hijacking
+      // into native fullscreen (even in split view). It also tracks
+      // playback intent per video for the narrow fullscreen-exit
+      // resume below.
       function makeInline(root) {
         try {
           var vids = (root && root.querySelectorAll) ? root.querySelectorAll('video') : [];
           vids.forEach(function(v) {
             v.setAttribute('playsinline', '');
             v.setAttribute('webkit-playsinline', '');
-            if (!v.__noiselessInline) {
-              v.__noiselessInline = true;
-              v.addEventListener('play', function() { wasPlaying = true; });
+            if (!v.__noiselessFSWatched) {
+              v.__noiselessFSWatched = true;
+              v.__noiselessWantPlay = false;
+              v.addEventListener('play', function() { v.__noiselessWantPlay = true; });
+              v.addEventListener('playing', function() { v.__noiselessWantPlay = true; });
+              v.addEventListener('ended', function() { v.__noiselessWantPlay = false; });
               v.addEventListener('pause', function() {
-                // A pause caused by native fullscreen exit is undone in
-                // the webkitendfullscreen handler below.
-                if (!document.webkitFullscreenElement) wasPlaying = false;
+                // Intentional pause: user tapped the player and no
+                // fullscreen transition is in flight.
+                var sinceExit = Date.now() - lastFullscreenExit;
+                if (Date.now() - lastUserTap < 900 && sinceExit > 1500) {
+                  v.__noiselessWantPlay = false;
+                  return;
+                }
+                // Bounded resume, ONLY around a fullscreen exit (the
+                // "解除すると一瞬止まる" pause). At most 3 tries in
+                // 1.5s, then we accept the pause. This cannot turn
+                // into the old alternating-stop loop because it is
+                // not triggered by another pane/app starting audio.
+                if (v.__noiselessWantPlay && !v.ended && !document.hidden &&
+                    sinceExit < 1500) {
+                  [60, 300, 700].forEach(function(delay) {
+                    setTimeout(function() {
+                      if (v.paused && v.__noiselessWantPlay && !v.ended &&
+                          !document.hidden &&
+                          Date.now() - lastFullscreenExit < 2000) {
+                        var pr = v.play();
+                        if (pr && pr.catch) pr.catch(function(){});
+                      }
+                    }, delay);
+                  });
+                }
               });
               v.addEventListener('webkitendfullscreen', function() {
-                if (wasPlaying && v.paused) {
-                  setTimeout(function() { v.play().catch(function(){}); }, 60);
+                lastFullscreenExit = Date.now();
+                if (v.__noiselessWantPlay && v.paused && !v.ended) {
+                  [60, 300, 700].forEach(function(delay) {
+                    setTimeout(function() {
+                      if (v.paused && v.__noiselessWantPlay && !document.hidden) {
+                        var pr = v.play();
+                        if (pr && pr.catch) pr.catch(function(){});
+                      }
+                    }, delay);
+                  });
                 }
               });
             }
           });
         } catch(e) {}
       }
-      window.__noiselessApplySplit = function() { makeInline(document); };
+      window.__noiselessApplySplit = function() {
+        makeInline(document);
+        // Split turned off while a fake (pane) fullscreen was active:
+        // restore the element instead of leaving it fixed/full-size,
+        // which was one source of the broken layout after unsplitting.
+        if (!window.__noiselessSplit && fakeEl) exitFake();
+      };
+      window.__noiselessExitFakeFullscreen = function() { if (fakeEl) exitFake(); };
       document.addEventListener('DOMContentLoaded', function() { makeInline(document); });
       makeInline(document);
       var inlineObs = new MutationObserver(function(muts) {
@@ -393,69 +640,165 @@ enum Scripts {
         } else { setTimeout(startInlineObs, 100); }
       }
       startInlineObs();
+      ['fullscreenchange','webkitfullscreenchange'].forEach(function(ev) {
+        document.addEventListener(ev, function() {
+          if (!document.fullscreenElement && !document.webkitFullscreenElement && !fakeEl) {
+            lastFullscreenExit = Date.now();
+          }
+        }, true);
+      });
 
-      function enter(el) {
-        if (fakeEl === el) return;
-        exit();
-        fakeEl = el;
-        saved = el.getAttribute('style');
+      function playerContainer(el) {
+        if (!el) return document.querySelector('.html5-video-player') || document.querySelector('video');
+        if (el.tagName === 'VIDEO') {
+          return el.closest('.html5-video-player') || el.parentElement || el;
+        }
+        return el;
+      }
+      function applyFakeStyles(el) {
         var st = el.style;
         st.setProperty('position', 'fixed', 'important');
         st.setProperty('top', '0', 'important');
         st.setProperty('left', '0', 'important');
         st.setProperty('right', '0', 'important');
         st.setProperty('bottom', '0', 'important');
-        st.setProperty('width', '100%', 'important');
-        st.setProperty('height', '100%', 'important');
+        st.setProperty('width', '100vw', 'important');
+        st.setProperty('height', '100vh', 'important');
         st.setProperty('max-width', 'none', 'important');
         st.setProperty('max-height', 'none', 'important');
         st.setProperty('margin', '0', 'important');
+        st.setProperty('padding', '0', 'important');
         st.setProperty('background', '#000', 'important');
         st.setProperty('z-index', '2147483647', 'important');
+        st.setProperty('transform', 'none', 'important');
+        st.setProperty('clip-path', 'none', 'important');
+        st.setProperty('opacity', '1', 'important');
+        st.setProperty('visibility', 'visible', 'important');
         var v = el.tagName === 'VIDEO' ? el : el.querySelector('video');
-        if (v) {
+        if (v && v !== el) {
+          if (savedVideoStyle === undefined) savedVideoStyle = v.getAttribute('style');
           v.style.setProperty('width', '100%', 'important');
           v.style.setProperty('height', '100%', 'important');
+          v.style.setProperty('left', '0', 'important');
+          v.style.setProperty('top', '0', 'important');
         }
+      }
+      function fireChange(el) {
         try { document.dispatchEvent(new Event('fullscreenchange')); } catch(e) {}
         try { document.dispatchEvent(new Event('webkitfullscreenchange')); } catch(e) {}
+        try { window.dispatchEvent(new Event('resize')); } catch(e) {}
       }
-      function exit() {
+      function enterFake(rawEl) {
+        var el = playerContainer(rawEl);
+        if (!el) return;
+        if (fakeEl === el) return;
+        if (fakeEl) exitFake();
+        fakeEl = el;
+        savedStyle = el.getAttribute('style');
+        savedVideoStyle = undefined;
+        savedParent = null;
+        savedNext = null;
+        try {
+          savedOverflow = {
+            html: document.documentElement.style.overflow,
+            body: document.body ? document.body.style.overflow : ''
+          };
+          document.documentElement.style.setProperty('overflow', 'hidden', 'important');
+          if (document.body) document.body.style.setProperty('overflow', 'hidden', 'important');
+        } catch(e) {}
+        applyFakeStyles(el);
+        // Verify the fixed box really covers the pane viewport. If a
+        // transformed/clipping ancestor shrank or offset it, move the
+        // element to <body> (restored exactly on exit).
+        try {
+          var r = el.getBoundingClientRect();
+          var covers = Math.abs(r.left) <= 2 && Math.abs(r.top) <= 2 &&
+            r.width >= window.innerWidth - 2 && r.height >= window.innerHeight - 2;
+          if (!covers && document.body && el.parentElement !== document.body) {
+            savedParent = el.parentElement;
+            savedNext = el.nextSibling;
+            document.body.appendChild(el);
+            applyFakeStyles(el);
+          }
+        } catch(e) {}
+        fireChange(el);
+        // Players size themselves on resize; nudge once more after
+        // layout settles.
+        setTimeout(function() { try { window.dispatchEvent(new Event('resize')); } catch(e) {} }, 120);
+      }
+      function exitFake() {
         if (!fakeEl) return;
-        var v = fakeEl.tagName === 'VIDEO' ? fakeEl : fakeEl.querySelector('video');
-        var resume = v && wasPlaying && v.paused;
-        if (saved === null) fakeEl.removeAttribute('style');
-        else fakeEl.setAttribute('style', saved);
-        fakeEl = null; saved = null;
-        try { document.dispatchEvent(new Event('fullscreenchange')); } catch(e) {}
-        try { document.dispatchEvent(new Event('webkitfullscreenchange')); } catch(e) {}
-        if (resume) setTimeout(function() { v.play().catch(function(){}); }, 60);
+        var el = fakeEl;
+        var v = el.tagName === 'VIDEO' ? el : el.querySelector('video');
+        var resume = v && v.__noiselessWantPlay && v.paused && !v.ended;
+        lastFullscreenExit = Date.now();
+        fakeEl = null;
+        if (savedStyle === null) el.removeAttribute('style');
+        else el.setAttribute('style', savedStyle);
+        if (v && v !== el && savedVideoStyle !== undefined) {
+          if (savedVideoStyle === null) v.removeAttribute('style');
+          else v.setAttribute('style', savedVideoStyle);
+        }
+        savedStyle = null;
+        savedVideoStyle = undefined;
+        try {
+          if (savedOverflow) {
+            document.documentElement.style.overflow = savedOverflow.html || '';
+            if (document.body) document.body.style.overflow = savedOverflow.body || '';
+            savedOverflow = null;
+          }
+        } catch(e) {}
+        try {
+          if (savedParent && savedParent.isConnected) {
+            if (savedNext && savedNext.parentElement === savedParent) {
+              savedParent.insertBefore(el, savedNext);
+            } else {
+              savedParent.appendChild(el);
+            }
+          } else if (savedParent && el.parentElement === document.body) {
+            // The page navigated away while fake-fullscreen; do not
+            // leave the orphaned player overlaying the new page.
+            el.remove();
+          }
+        } catch(e) {}
+        savedParent = null;
+        savedNext = null;
+        fireChange(el);
+        setTimeout(function() { try { window.dispatchEvent(new Event('resize')); } catch(e) {} }, 120);
+        if (resume) {
+          [60, 300].forEach(function(delay) {
+            setTimeout(function() {
+              if (v.paused && v.__noiselessWantPlay && !document.hidden) {
+                var pr = v.play();
+                if (pr && pr.catch) pr.catch(function(){});
+              }
+            }, delay);
+          });
+        }
       }
-      // Do NOT shadow document.fullscreenElement with a getter that
-      // returns null outside split view: players (YouTube) read it to
-      // decide whether the fullscreen button should enter or exit, and
-      // a permanently-null value made the button dead. Only report the
-      // fake element while a fake (split-pane) fullscreen is active.
+      // Report the fake element only while fake fullscreen is active;
+      // outside split view the native values pass through untouched
+      // (shadowing them permanently made YouTube's button dead).
       try {
-        var nativeDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement');
+        var nativeFSDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement');
         Object.defineProperty(document, 'fullscreenElement', {
           configurable: true,
           get: function() {
             if (fakeEl) return fakeEl;
-            if (nativeDesc && nativeDesc.get) return nativeDesc.get.call(document);
+            if (nativeFSDesc && nativeFSDesc.get) return nativeFSDesc.get.call(document);
+            return null;
+          }
+        });
+        var nativeWkDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'webkitFullscreenElement');
+        Object.defineProperty(document, 'webkitFullscreenElement', {
+          configurable: true,
+          get: function() {
+            if (fakeEl) return fakeEl;
+            if (nativeWkDesc && nativeWkDesc.get) return nativeWkDesc.get.call(document);
             return null;
           }
         });
       } catch(e) {}
-      function nativeVideoFullscreen(el) {
-        var v = (el && el.tagName === 'VIDEO') ? el
-          : (el && el.querySelector ? el.querySelector('video') : null)
-          || document.querySelector('video');
-        if (v && origVideoEnter) {
-          try { origVideoEnter.call(v); return true; } catch(e) {}
-        }
-        return false;
-      }
       // Players check fullscreenEnabled before even trying; WKWebView
       // on iPhone reports false, which made YouTube show
       // 「全画面表示は利用できません」 without calling anything.
@@ -465,8 +808,28 @@ enum Scripts {
         Object.defineProperty(document, 'webkitFullscreenEnabled',
           { configurable: true, get: function() { return true; } });
       } catch(e) {}
+      function nativeVideoFullscreen(el) {
+        var v = (el && el.tagName === 'VIDEO') ? el
+          : (el && el.querySelector ? el.querySelector('video') : null)
+          || document.querySelector('video');
+        if (v && origVideoEnter) {
+          try { origVideoEnter.call(v); return true; } catch(e) {}
+        }
+        if (v && origSetMode) {
+          try { origSetMode.call(v, 'fullscreen'); return true; } catch(e) {}
+        }
+        return false;
+      }
       Element.prototype.requestFullscreen = function() {
-        if (window.__noiselessSplit) { enter(this); return Promise.resolve(); }
+        if (window.__noiselessSplit) {
+          // Toggle: a second request while fake-fullscreen is an exit.
+          if (fakeEl && (fakeEl === this || fakeEl.contains(this) || this.contains(fakeEl))) {
+            exitFake();
+          } else {
+            enterFake(this);
+          }
+          return Promise.resolve();
+        }
         var el = this;
         // A video is present: native video fullscreen is the reliable
         // path on iPhone. Element fullscreen often returns a rejected
@@ -488,7 +851,14 @@ enum Scripts {
         return Promise.resolve();
       };
       var webkitReq = function() {
-        if (window.__noiselessSplit) { enter(this); return; }
+        if (window.__noiselessSplit) {
+          if (fakeEl && (fakeEl === this || fakeEl.contains(this) || this.contains(fakeEl))) {
+            exitFake();
+          } else {
+            enterFake(this);
+          }
+          return;
+        }
         if (nativeVideoFullscreen(this)) return;
         if (origWebkitReq) {
           try { return origWebkitReq.apply(this, arguments); } catch(e) {}
@@ -498,20 +868,59 @@ enum Scripts {
       Element.prototype.webkitRequestFullScreen = webkitReq;
       if (origVideoEnter) {
         HTMLVideoElement.prototype.webkitEnterFullscreen = function() {
-          if (window.__noiselessSplit) {
-            enter(this.closest('.html5-video-player') || this.parentElement || this);
-            return;
-          }
+          if (window.__noiselessSplit) { enterFake(this); return; }
           return origVideoEnter.apply(this, arguments);
         };
       }
+      // The presentation-mode API is what YouTube's mobile player
+      // actually uses on iOS in many builds; without intercepting it,
+      // split view still went native-fullscreen (or did nothing).
+      if (origSetMode) {
+        HTMLVideoElement.prototype.webkitSetPresentationMode = function(mode) {
+          if (window.__noiselessSplit) {
+            if (mode === 'fullscreen') { enterFake(this); return; }
+            if (mode === 'inline' && fakeEl) { exitFake(); return; }
+            // picture-in-picture passes through even in split view.
+          } else if (mode === 'inline' && fakeEl) {
+            exitFake();
+            return;
+          }
+          return origSetMode.apply(this, arguments);
+        };
+      }
+      try {
+        var modeDesc = Object.getOwnPropertyDescriptor(
+          HTMLVideoElement.prototype, 'webkitPresentationMode');
+        if (modeDesc && modeDesc.get) {
+          Object.defineProperty(HTMLVideoElement.prototype, 'webkitPresentationMode', {
+            configurable: true,
+            get: function() {
+              if (fakeEl && (fakeEl === this || fakeEl.contains(this))) return 'fullscreen';
+              return modeDesc.get.call(this);
+            }
+          });
+        }
+        var dispDesc = Object.getOwnPropertyDescriptor(
+          HTMLVideoElement.prototype, 'webkitDisplayingFullscreen');
+        if (dispDesc && dispDesc.get) {
+          Object.defineProperty(HTMLVideoElement.prototype, 'webkitDisplayingFullscreen', {
+            configurable: true,
+            get: function() {
+              if (fakeEl && (fakeEl === this || fakeEl.contains(this))) return true;
+              return dispDesc.get.call(this);
+            }
+          });
+        }
+      } catch(e) {}
       document.exitFullscreen = function() {
-        if (fakeEl) { exit(); return Promise.resolve(); }
+        if (fakeEl) { exitFake(); return Promise.resolve(); }
+        lastFullscreenExit = Date.now();
         return origExit ? origExit.apply(document, arguments) : Promise.resolve();
       };
       if (origWebkitExit) {
         document.webkitExitFullscreen = function() {
-          if (fakeEl) { exit(); return; }
+          if (fakeEl) { exitFake(); return; }
+          lastFullscreenExit = Date.now();
           return origWebkitExit.apply(document, arguments);
         };
       }
@@ -635,6 +1044,213 @@ enum Scripts {
       setInterval(function(){ if (!document.hidden) sweep(); }, 2500);
       sweep();
     })();
+    """
+
+    /// X (twitter.com / x.com) logged-out login wall: hide the
+    /// "ログインしろ" modal and bottom banner so the timeline /
+    /// explore content behind them stays readable without an account,
+    /// and undo the scroll lock the modal installs. Nodes are hidden
+    /// with display:none, never removed (React re-renders / crashes
+    /// when its nodes are detached). A dialog is only hidden when it
+    /// actually contains a login/signup call-to-action, so media
+    /// viewers and other real dialogs are untouched. Honest limit:
+    /// X decides server-side what logged-out visitors may see; some
+    /// pages (home timeline, profiles in some regions) still redirect
+    /// to a login page that no client-side hiding can turn into
+    /// content. The start-page shortcut therefore opens /explore.
+    static let xGuard = """
+    (function() {
+      if (window.__noiselessX) return;
+      window.__noiselessX = true;
+      if (!/(^|\\.)(x\\.com|twitter\\.com)$/.test(location.hostname)) return;
+      var LOGIN_HREF = /\\/(i\\/flow\\/(login|signup)|login|signup)(\\?|$|\\/)/;
+      function injectStyle() {
+        try {
+          if (document.getElementById('noiseless-x-style')) return;
+          var st = document.createElement('style');
+          st.id = 'noiseless-x-style';
+          // :has() lets CSS hide only dialogs that contain a login CTA,
+          // before first paint, without touching media dialogs.
+          st.textContent = [
+            '[role="dialog"]:has(a[href*="/i/flow/login"]),',
+            '[role="dialog"]:has(a[href*="/i/flow/signup"]),',
+            '[data-testid="sheetDialog"]:has(a[href*="/i/flow/login"]),',
+            '[data-testid="sheetDialog"]:has(a[href*="/i/flow/signup"]),',
+            '[aria-modal="true"]:has(a[href*="/login"])',
+            '{display:none !important;}'
+          ].join('');
+          (document.head || document.documentElement).appendChild(st);
+        } catch(e) {}
+      }
+      function containsLoginCTA(el) {
+        try {
+          var links = el.querySelectorAll('a[href]');
+          for (var i = 0; i < links.length; i++) {
+            var href = links[i].getAttribute('href') || '';
+            if (LOGIN_HREF.test(href)) return true;
+          }
+          var text = (el.textContent || '').slice(0, 400);
+          return /(ログイン|Log in|Sign up|アカウントを作成)/.test(text) &&
+                 /(ログイン|Log in)/.test(text);
+        } catch(e) { return false; }
+      }
+      function hide(el) {
+        try { el.style.setProperty('display', 'none', 'important'); } catch(e) {}
+      }
+      function unlockScroll() {
+        try {
+          [document.documentElement, document.body].forEach(function(el) {
+            if (!el) return;
+            var s = getComputedStyle(el);
+            if (s.overflow === 'hidden' || s.overflowY === 'hidden') {
+              el.style.setProperty('overflow', 'visible', 'important');
+              el.style.setProperty('overflow-y', 'visible', 'important');
+            }
+            if (el.style.position === 'fixed') {
+              el.style.removeProperty('position');
+            }
+          });
+        } catch(e) {}
+      }
+      function sweep() {
+        try {
+          injectStyle();
+          var hidSomething = false;
+          var hidDialog = false;
+          // Login modal / sheet dialog.
+          document.querySelectorAll(
+            '[role="dialog"], [data-testid="sheetDialog"], [aria-modal="true"]'
+          ).forEach(function(el) {
+            if (el.querySelector('video, img[src*="media"]') &&
+                !containsLoginCTA(el)) return;
+            if (containsLoginCTA(el)) {
+              hide(el); hidSomething = true; hidDialog = true;
+            }
+          });
+          // Bottom login/signup banner: climb from a login link to the
+          // fixed banner container, but never into the timeline itself.
+          document.querySelectorAll('a[href]').forEach(function(a) {
+            var href = a.getAttribute('href') || '';
+            if (!LOGIN_HREF.test(href)) return;
+            var node = a.parentElement;
+            for (var depth = 0; depth < 7 && node && node !== document.body; depth++) {
+              if (node.querySelector('[data-testid="tweet"], article')) break;
+              var s = getComputedStyle(node);
+              var r = node.getBoundingClientRect();
+              if ((s.position === 'fixed' || s.position === 'sticky') &&
+                  r.width >= window.innerWidth * 0.7 &&
+                  r.height > 0 && r.height <= window.innerHeight * 0.45) {
+                hide(node);
+                hidSomething = true;
+                break;
+              }
+              node = node.parentElement;
+            }
+          });
+          // Dimming mask left behind by a hidden login dialog only;
+          // a mask on its own may belong to a media viewer.
+          if (hidDialog) document.querySelectorAll('[data-testid="mask"]').forEach(function(el) {
+            var r = el.getBoundingClientRect();
+            if (r.width >= window.innerWidth * 0.9 &&
+                r.height >= window.innerHeight * 0.9) {
+              hide(el);
+              hidSomething = true;
+            }
+          });
+          // In-timeline "log in to see more" prompt cells (no tweet in
+          // them, just the CTA).
+          document.querySelectorAll('[data-testid="cellInnerDiv"]').forEach(function(el) {
+            if (el.querySelector('[data-testid="tweet"], article')) return;
+            if (containsLoginCTA(el)) {
+              var r = el.getBoundingClientRect();
+              if (r.height > 0 && r.height <= window.innerHeight * 0.6) {
+                hide(el);
+                hidSomething = true;
+              }
+            }
+          });
+          if (hidSomething) unlockScroll();
+        } catch(e) {}
+      }
+      var scheduled = false;
+      function schedule() {
+        if (scheduled) return;
+        scheduled = true;
+        setTimeout(function() { scheduled = false; sweep(); }, 250);
+      }
+      new MutationObserver(schedule)
+        .observe(document.documentElement, {childList: true, subtree: true});
+      setInterval(function(){ if (!document.hidden) sweep(); }, 2000);
+      sweep();
+    })();
+    """
+
+    /// Layout reset run (page world) after split start/stop, divider
+    /// drag end, tab switch and foreground return. Exits any leftover
+    /// fake fullscreen, then fires resize so players / responsive
+    /// layouts recompute against the real pane size instead of keeping
+    /// stale dimensions (the "分割解除後にレイアウトとタッチ位置が
+    /// とんでもなくずれる" state). Does not scroll the page or touch
+    /// the DOM structure.
+    static let layoutReset = """
+    (function() {
+      try {
+        if (window.__noiselessExitFakeFullscreen) window.__noiselessExitFakeFullscreen();
+      } catch(e) {}
+      try {
+        var fire = function() {
+          window.dispatchEvent(new Event('resize'));
+          // Force a synchronous reflow so the next paint uses the
+          // recomputed layout.
+          void document.documentElement.offsetHeight;
+        };
+        fire();
+        setTimeout(fire, 150);
+        setTimeout(fire, 450);
+      } catch(e) {}
+      return true;
+    })()
+    """
+
+    /// One gentle media-recovery probe (isolated world, so it can read
+    /// the intent flags mediaWatcher stored on the elements). Returns
+    /// "state|currentTime" where state is one of:
+    /// none / playing / resumed / stalled / error / paused-intentional.
+    /// Native code decides whether a reload is warranted; this script
+    /// never reloads and resumes at most the videos that were playing
+    /// before backgrounding (wantPlay), exactly once per call.
+    static let mediaRecoveryProbe = """
+    (function() {
+      try {
+        var vids = document.querySelectorAll('video');
+        if (!vids.length) return 'none|0';
+        var state = 'paused-intentional';
+        var time = 0;
+        vids.forEach(function(m) {
+          if (m.currentTime > time) time = m.currentTime;
+          if (m.error) { state = 'error'; return; }
+          if (m.ended) return;
+          if (!m.paused && m.readyState > 2) {
+            if (state !== 'error') state = 'playing';
+            return;
+          }
+          if (!m.paused && m.readyState <= 2) {
+            // Claims to play but has no data: kick once, report
+            // stalled so native can re-check shortly after.
+            var pr = m.play();
+            if (pr && pr.catch) pr.catch(function(){});
+            if (state !== 'error' && state !== 'playing') state = 'stalled';
+            return;
+          }
+          if (m.paused && m.__noiselessWantPlay) {
+            var pr2 = m.play();
+            if (pr2 && pr2.catch) pr2.catch(function(){});
+            if (state !== 'error' && state !== 'playing') state = 'resumed';
+          }
+        });
+        return state + '|' + time;
+      } catch(e) { return 'none|0'; }
+    })()
     """
 
     /// Extract visible text nodes for translation. Returns a JSON string

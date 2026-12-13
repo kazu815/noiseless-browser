@@ -74,24 +74,19 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
 
     private let messageHandler = PaneMessageHandler()
 
-    init(isPrivate: Bool) {
-        self.isPrivate = isPrivate
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.allowsPictureInPictureMediaPlayback = true
-        // Real element fullscreen (YouTube's button): without this,
-        // WKWebView reports fullscreen as unavailable on iPhone.
-        config.preferences.isElementFullscreenEnabled = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        if isPrivate {
-            config.websiteDataStore = .nonPersistent()
-        }
-        let controller = config.userContentController
-        controller.add(messageHandler, contentWorld: .defaultClient, name: "noiseless")
+    /// Installs every user script. Split state is baked into a tiny
+    /// document-start script so a page that navigates *while* split
+    /// already knows it is in a pane before the user can tap the
+    /// fullscreen button (previously the flag only arrived at
+    /// didFinish, and split fullscreen silently went native / failed).
+    /// Reinstalling on split toggle only affects future documents;
+    /// the live document is updated by pushSplitFlagToPage().
+    static func installUserScripts(on controller: WKUserContentController,
+                                   split: Bool) {
+        controller.removeAllUserScripts()
         for source in [Scripts.overlayGuard, Scripts.youtubeGuard,
                        Scripts.mediaWatcher, Scripts.prCardGuard,
-                       Scripts.popupGuard] {
+                       Scripts.popupGuard, Scripts.xGuard] {
             controller.addUserScript(WKUserScript(
                 source: source,
                 injectionTime: .atDocumentEnd,
@@ -99,6 +94,12 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
                 in: .defaultClient
             ))
         }
+        controller.addUserScript(WKUserScript(
+            source: "window.__noiselessSplit = \(split ? "true" : "false");",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        ))
         // Page-world script (no message handler is exposed there) so
         // requestFullscreen can be kept inside the split pane.
         controller.addUserScript(WKUserScript(
@@ -115,6 +116,31 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
             forMainFrameOnly: false,
             in: .page
         ))
+    }
+
+    /// Set when the WebContent process died while this pane was not
+    /// on screen; the pane reloads when it becomes visible instead of
+    /// every background tab reloading at once.
+    var needsReloadOnVisible = false
+    private var lastRecoveryReload: Date?
+    private var lastXLoginRedirect: Date?
+
+    init(isPrivate: Bool) {
+        self.isPrivate = isPrivate
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        // Real element fullscreen (YouTube's button): without this,
+        // WKWebView reports fullscreen as unavailable on iPhone.
+        config.preferences.isElementFullscreenEnabled = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        if isPrivate {
+            config.websiteDataStore = .nonPersistent()
+        }
+        let controller = config.userContentController
+        controller.add(messageHandler, contentWorld: .defaultClient, name: "noiseless")
+        Self.installUserScripts(on: controller, split: false)
         if let list = AdBlockManager.shared.compiledList {
             controller.add(list)
         }
@@ -127,6 +153,13 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         updateUserAgent()
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.keyboardDismissMode = .interactive
+        // The container already sits below the tab/address bars, so the
+        // scroll view must not add its own safe-area inset. A changing
+        // adjustedContentInset across split start/stop shifted the page
+        // (and its touch targets) by the inset amount.
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.contentInset = .zero
+        webView.scrollView.scrollIndicatorInsets = .zero
 
         observations = [
             webView.observe(\.title, options: [.new]) { [weak self] view, _ in
@@ -214,7 +247,127 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         guard inSplitLayout != on else { return }
         inSplitLayout = on
         applyZoom()
+        Self.installUserScripts(
+            on: webView.configuration.userContentController, split: on)
         pushSplitFlagToPage()
+    }
+
+    /// Reconcile every piece of geometry that can drift across split
+    /// start/stop, tab switches and foreground returns: transforms,
+    /// bounds origin, scroll insets/offset, pinch zoom, pageZoom, and
+    /// (via JS) leftover fake-fullscreen styles + a resize event so
+    /// the page recomputes its layout for the real pane size. This is
+    /// the fix for YouTube's layout and touch positions being wildly
+    /// offset after unsplitting. It never reloads and never scrolls
+    /// the page back to the top.
+    func normalizeLayout() {
+        let scrollView = webView.scrollView
+        webView.transform = .identity
+        scrollView.transform = .identity
+        if webView.bounds.origin != .zero {
+            webView.bounds.origin = .zero
+        }
+        scrollView.contentInsetAdjustmentBehavior = .never
+        if scrollView.contentInset != .zero {
+            scrollView.contentInset = .zero
+        }
+        if scrollView.scrollIndicatorInsets != .zero {
+            scrollView.scrollIndicatorInsets = .zero
+        }
+        // A leftover pinch zoom scales rendering but not the layout
+        // viewport, which reads as "touch position is shifted".
+        if abs(scrollView.zoomScale - 1) > 0.01 {
+            scrollView.setZoomScale(1, animated: false)
+        }
+        // Clamp an out-of-range offset (can happen when the pane
+        // shrinks/grows) without otherwise moving the scroll position.
+        let maxX = max(scrollView.contentSize.width - scrollView.bounds.width, 0)
+        let maxY = max(scrollView.contentSize.height - scrollView.bounds.height, 0)
+        let clamped = CGPoint(
+            x: min(max(scrollView.contentOffset.x, 0), maxX),
+            y: min(max(scrollView.contentOffset.y, 0), maxY)
+        )
+        if clamped != scrollView.contentOffset, scrollView.contentSize != .zero {
+            scrollView.contentOffset = clamped
+        }
+        applyZoom()
+        pushSplitFlagToPage()
+        webView.evaluateJavaScript(
+            Scripts.layoutReset, in: nil, in: .page, completionHandler: nil)
+    }
+
+    /// Reload after a WebContent process death / unrecoverable stall,
+    /// at most once per cooldown so a crashing page cannot loop.
+    /// For YouTube watch pages the current time is carried over as
+    /// &t= so the video resumes near where it froze.
+    func recoveryReload(videoTime: Double = 0, force: Bool = false) {
+        guard let url = webView.url,
+              url.scheme == "http" || url.scheme == "https" else { return }
+        // Stall reloads are limited to once a minute; a dead
+        // WebContent process (force) may reload sooner, since reload
+        // is the only way back, but still not in a tight crash loop.
+        let cooldown: TimeInterval = force ? 10 : 60
+        if let last = lastRecoveryReload,
+           Date().timeIntervalSince(last) < cooldown {
+            return
+        }
+        lastRecoveryReload = Date()
+        needsReloadOnVisible = false
+        errorMessage = nil
+        if videoTime > 5, host.contains("youtube."),
+           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            var items = (components.queryItems ?? []).filter { $0.name != "t" }
+            items.append(URLQueryItem(name: "t", value: String(Int(videoTime))))
+            components.queryItems = items
+            if let resumed = components.url {
+                webView.load(URLRequest(url: resumed))
+                return
+            }
+        }
+        webView.reload()
+    }
+
+    /// Gentle foreground recovery: ask the page whether its video is
+    /// playing / resumed / stalled, and only if it is still stalled a
+    /// few seconds later fall back to a (cooldown-limited) reload.
+    /// Resuming here is once-per-foreground, never a loop, so it
+    /// cannot recreate the alternating-stop fight between panes.
+    func recoverMediaAfterForeground() {
+        guard !isStartPage else { return }
+        normalizeLayout()
+        webView.evaluateJavaScript(
+            Scripts.mediaRecoveryProbe, in: nil, in: .defaultClient
+        ) { [weak self] result in
+            guard let strongSelf = self,
+                  let value = (try? result.get()) as? String else { return }
+            let parts = value.split(separator: "|")
+            let state = parts.first.map(String.init) ?? ""
+            let time = parts.count > 1 ? Double(parts[1]) ?? 0 : 0
+            guard state == "stalled" || state == "error" else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let strongSelf = self, strongSelf.webView.window != nil
+                else { return }
+                strongSelf.webView.evaluateJavaScript(
+                    Scripts.mediaRecoveryProbe, in: nil, in: .defaultClient
+                ) { [weak self] second in
+                    guard let strongSelf = self,
+                          let value2 = (try? second.get()) as? String else { return }
+                    let state2 = value2.split(separator: "|").first.map(String.init) ?? ""
+                    if state2 == "stalled" || state2 == "error" {
+                        strongSelf.recoveryReload(videoTime: time)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Called when this pane becomes the visible one again.
+    func paneBecameVisible() {
+        if needsReloadOnVisible {
+            recoveryReload()
+        } else {
+            normalizeLayout()
+        }
     }
 
     private func pushSplitFlagToPage() {
@@ -336,6 +489,14 @@ extension WebPane {
                 self?.onBlocked?(count)
             case "media":
                 self?.isPlayingAudio = body["playing"] as? Bool ?? false
+            case "stalled":
+                // Video stuck buffering for 25s+ (watchdog in
+                // mediaWatcher). Reload only if on screen; the
+                // cooldown in recoveryReload prevents loops.
+                guard let strongSelf = self,
+                      strongSelf.webView.window != nil else { return }
+                let time = (body["time"] as? NSNumber)?.doubleValue ?? 0
+                strongSelf.recoveryReload(videoTime: time)
             default:
                 break
             }
@@ -378,6 +539,28 @@ extension WebPane: WKNavigationDelegate {
 
         switch scheme {
         case "http", "https":
+            // X logged-out wall: a *redirect* (not a tapped link) into
+            // the login flow goes to /explore instead, where the
+            // timeline is readable behind the (hidden) login modal.
+            // A tapped login link is honoured so signing in stays
+            // possible, and a cooldown prevents a redirect loop if X
+            // insists on bouncing /explore back to login.
+            if navigationAction.targetFrame?.isMainFrame == true,
+               navigationAction.navigationType != .linkActivated,
+               let host = url.host?.lowercased(),
+               host == "x.com" || host.hasSuffix(".x.com") ||
+               host == "twitter.com" || host.hasSuffix(".twitter.com"),
+               url.path.contains("/i/flow/login") || url.path == "/login" {
+                let cooledDown = lastXLoginRedirect.map {
+                    Date().timeIntervalSince($0) > 15
+                } ?? true
+                if cooledDown, let explore = URL(string: "https://x.com/explore") {
+                    lastXLoginRedirect = Date()
+                    decisionHandler(.cancel)
+                    load(explore)
+                    return
+                }
+            }
             // Strip tracking parameters on main-frame navigations.
             if navigationAction.targetFrame?.isMainFrame == true,
                let cleaned = Self.strippingTrackingParams(url), cleaned != url {
@@ -435,7 +618,23 @@ extension WebPane: WKNavigationDelegate {
         completionHandler(.performDefaultHandling, nil)
     }
 
+    /// The WebContent process died (memory pressure, long background
+    /// stay): the page would otherwise sit on a frozen / forever-
+    /// loading surface. Reload if visible, otherwise defer until the
+    /// pane is shown again.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DispatchQueue.main.async { [weak self] in
+            guard let strongSelf = self, !strongSelf.isStartPage else { return }
+            if webView.window != nil {
+                strongSelf.recoveryReload(force: true)
+            } else {
+                strongSelf.needsReloadOnVisible = true
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        needsReloadOnVisible = false
         applyZoom()
         if playbackRate != 1.0 { applyPlaybackRate() }
         pushSplitFlagToPage()
@@ -541,8 +740,14 @@ final class BrowserTab: ObservableObject, Identifiable {
         self.primary = WebPane(isPrivate: isPrivate)
     }
 
+    /// Wrap an existing pane (split close / displaced pane) without
+    /// recreating its WKWebView.
+    init(pane: WebPane) {
+        self.primary = pane
+    }
+
     var isSplit: Bool { secondary != nil }
-    var isPrivate: Bool { primary.isPrivate }
+    var isPrivate: Bool { panes.contains(where: { $0.isPrivate }) }
     var panes: [WebPane] {
         if let secondary = secondary { return [primary, secondary] }
         return [primary]
@@ -636,75 +841,186 @@ final class BrowserStore: ObservableObject {
 
     func newTab(isPrivate: Bool = false, url: URL? = nil) {
         let tab = makeTab(isPrivate: isPrivate)
-        tabs.append(tab)
-        activeTabID = tab.id
-        focusedPaneID = tab.primary.id
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            tabs.append(tab)
+            activeTabID = tab.id
+            focusedPaneID = tab.primary.id
+        }
         if let url = url { tab.primary.load(url) }
     }
 
     func closeTab(_ tab: BrowserTab) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
-        tabs.remove(at: index)
-        if tabs.isEmpty {
-            let fresh = makeTab(isPrivate: false)
-            tabs = [fresh]
-            activeTabID = fresh.id
-            focusedPaneID = fresh.primary.id
-            return
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            tabs.remove(at: index)
+            if tabs.isEmpty {
+                let fresh = makeTab(isPrivate: false)
+                tabs = [fresh]
+                activeTabID = fresh.id
+                focusedPaneID = fresh.primary.id
+            } else if activeTabID == tab.id {
+                let next = tabs[min(index, tabs.count - 1)]
+                activeTabID = next.id
+                focusedPaneID = next.primary.id
+            }
         }
-        if activeTabID == tab.id {
-            let next = tabs[min(index, tabs.count - 1)]
-            activeTabID = next.id
-            focusedPaneID = next.primary.id
-        }
+        activeTab?.panes.forEach { $0.paneBecameVisible() }
     }
 
     func selectTab(_ tab: BrowserTab) {
-        activeTabID = tab.id
-        if focusedPaneID == nil || !tab.panes.contains(where: { $0.id == focusedPaneID }) {
-            focusedPaneID = tab.primary.id
+        guard activeTabID != tab.id else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            activeTabID = tab.id
+            if focusedPaneID == nil || !tab.panes.contains(where: { $0.id == focusedPaneID }) {
+                focusedPaneID = tab.primary.id
+            }
         }
+        // A pane whose process died in the background reloads now;
+        // otherwise geometry is reconciled for its new frame.
+        tab.panes.forEach { $0.paneBecameVisible() }
     }
 
     // MARK: Split
+    //
+    // Split is created ONLY by long-press-dragging an inactive tab
+    // onto the top/bottom half of the content (no split button), and
+    // closed by keeping the focused pane full-screen while the other
+    // pane moves into the tab bar right next to the current tab.
+    // Pane / WKWebView objects are moved, never recreated or
+    // reloaded, so playback and page state survive both operations.
 
-    func toggleSplit() {
-        guard let tab = activeTab else { return }
-        if tab.isSplit {
-            tab.secondary = nil
-            tab.primary.setSplitLayout(false)
-            focusedPaneID = tab.primary.id
-        } else {
-            let pane = WebPane(isPrivate: tab.isPrivate)
-            wire(pane)
-            tab.secondary = pane
-            tab.primary.setSplitLayout(true)
-            pane.setSplitLayout(true)
-            focusedPaneID = pane.id
+    enum SplitDropPosition {
+        case top, bottom
+    }
+
+    /// Whether this tab can be drag-split into the active tab:
+    /// it must be inactive and single-pane (a split tab is already a
+    /// pair; dragging it would have to break the pair apart).
+    func canDragSplit(_ tab: BrowserTab) -> Bool {
+        tab.id != activeTab?.id && !tab.isSplit
+    }
+
+    func splitWith(draggedTab: BrowserTab, position: SplitDropPosition) {
+        guard let active = activeTab,
+              canDragSplit(draggedTab),
+              let draggedIndex = tabs.firstIndex(where: { $0.id == draggedTab.id })
+        else { return }
+        let draggedPane = draggedTab.primary
+        // If the active tab is already split, the pane on the drop
+        // side is displaced into its own tab next to the active tab
+        // (same rule as closing a split) instead of being discarded.
+        var displaced: WebPane?
+        if active.isSplit {
+            displaced = position == .top ? active.primary : active.secondary
         }
-        tab.objectWillChange.send()
+        let staying: WebPane
+        if let secondary = active.secondary {
+            staying = position == .top ? secondary : active.primary
+        } else {
+            staying = active.primary
+        }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            tabs.remove(at: draggedIndex)
+            if let displaced = displaced {
+                displaced.setSplitLayout(false)
+                let displacedTab = BrowserTab(pane: displaced)
+                if let activeIndex = tabs.firstIndex(where: { $0.id == active.id }) {
+                    tabs.insert(displacedTab, at: activeIndex + 1)
+                } else {
+                    tabs.append(displacedTab)
+                }
+            }
+            switch position {
+            case .top:
+                active.primary = draggedPane
+                active.secondary = staying
+            case .bottom:
+                active.primary = staying
+                active.secondary = draggedPane
+            }
+            focusedPaneID = draggedPane.id
+        }
+        draggedPane.setSplitLayout(true)
+        staying.setSplitLayout(true)
+        active.objectWillChange.send()
         objectWillChange.send()
+        scheduleNormalize([draggedPane, staying])
     }
 
     func swapPanes() {
         guard let tab = activeTab, let secondary = tab.secondary else { return }
-        // Exchange pane objects; the container just re-frames the same
-        // WKWebViews, so nothing reloads and playback continues.
-        tab.secondary = tab.primary
-        tab.primary = secondary
+        // Exchange pane objects; the container animates the same
+        // WKWebViews to each other's frames, so nothing reloads and
+        // playback continues.
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            tab.secondary = tab.primary
+            tab.primary = secondary
+        }
         tab.objectWillChange.send()
         objectWillChange.send()
+        scheduleNormalize(tab.panes)
     }
 
+    /// Close the split keeping `pane` full-screen; the other pane
+    /// becomes a normal tab immediately to the right of this one in
+    /// the tab bar (animated insertion), keeping its page alive.
     func closeSplit(keeping pane: WebPane) {
-        guard let tab = activeTab, tab.isSplit else { return }
-        // Keep the chosen pane object itself (no URL reload).
-        tab.primary = pane
-        tab.secondary = nil
+        guard let tab = activeTab, tab.isSplit,
+              tab.panes.contains(where: { $0.id == pane.id }),
+              let other = tab.panes.first(where: { $0.id != pane.id })
+        else { return }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            tab.primary = pane
+            tab.secondary = nil
+            focusedPaneID = pane.id
+            let otherTab = BrowserTab(pane: other)
+            if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs.insert(otherTab, at: index + 1)
+            } else {
+                tabs.append(otherTab)
+            }
+        }
         pane.setSplitLayout(false)
-        focusedPaneID = pane.id
+        other.setSplitLayout(false)
         tab.objectWillChange.send()
         objectWillChange.send()
+        scheduleNormalize([pane])
+    }
+
+    func closeSplitKeepingFocused() {
+        guard let pane = focusedPane else { return }
+        closeSplit(keeping: pane)
+    }
+
+    /// Geometry reconciliation after the split animation settles
+    /// (plus once immediately, so the first frame is already sane).
+    private func scheduleNormalize(_ panes: [WebPane]) {
+        panes.forEach { $0.normalizeLayout() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            panes.forEach { $0.normalizeLayout() }
+        }
+    }
+
+    // MARK: Foreground / background
+
+    private var backgroundedAt: Date?
+
+    func handleBackground() {
+        backgroundedAt = Date()
+    }
+
+    /// Returning to the app: reconcile layout and gently recover
+    /// media in the visible tab only (recovering every tab at once
+    /// would restart the audio fight between panes/tabs).
+    func handleForeground() {
+        let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        guard let tab = activeTab else { return }
+        if away > 2 {
+            tab.panes.forEach { $0.recoverMediaAfterForeground() }
+        } else {
+            tab.panes.forEach { $0.normalizeLayout() }
+        }
     }
 
     // MARK: Navigation input

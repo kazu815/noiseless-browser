@@ -124,7 +124,7 @@ final class AdBlockManager {
         compiling = true
         let json = Self.ruleListJSON()
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "noiseless.blocklist.v4",
+            forIdentifier: "noiseless.blocklist.v5",
             encodedContentRuleList: json
         ) { [weak self] list, error in
             DispatchQueue.main.async {
@@ -186,6 +186,34 @@ final class AdBlockManager {
             ])
             index += chunkSize
         }
+
+        // YouTube-specific cosmetic hiding. The generic cosmetic rules
+        // above exclude youtube.com (their broad selectors would break
+        // the player layout), which also meant the YouTube selectors in
+        // that list never applied there. This dedicated rule hides only
+        // overlay / in-feed / companion ad slots on YouTube itself.
+        // The ad module and skip button are intentionally not hidden:
+        // Scripts.youtubeGuard needs them to auto-skip.
+        rules.append([
+            "trigger": [
+                "url-filter": "^https?://([^/]*\\.)?(youtube\\.com|youtu\\.be)([:/].*)?$",
+            ],
+            "action": [
+                "type": "css-display-none",
+                "selector": [
+                    ".ytp-ad-overlay-container", ".ytp-ad-image-overlay",
+                    ".ytp-ad-text-overlay", ".ytp-ad-overlay-slot",
+                    "ytd-ad-slot-renderer", "ytd-banner-promo-renderer",
+                    "ytd-in-feed-ad-layout-renderer", "ytd-display-ad-renderer",
+                    "ytd-companion-slot-renderer",
+                    "ytd-action-companion-ad-renderer",
+                    "ytd-promoted-sparkles-web-renderer",
+                    "ytm-promoted-video-renderer", "ytm-companion-slot",
+                    "ytm-promoted-sparkles-web-renderer", "ad-slot-renderer",
+                    "#masthead-ad", ".masthead-ad",
+                ].joined(separator: ", "),
+            ],
+        ])
 
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
               let json = String(data: data, encoding: .utf8) else {

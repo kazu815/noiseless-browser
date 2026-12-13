@@ -68,12 +68,24 @@ struct MenuSheet: View {
                     } label: {
                         Label("プライベートタブ", systemImage: "eyeglasses")
                     }
-                    Button {
-                        store.toggleSplit()
-                        dismiss()
-                    } label: {
-                        Label((store.activeTab?.isSplit ?? false) ? "分割を解除" : "上下分割にする",
-                              systemImage: "rectangle.split.1x2")
+                    if store.activeTab?.isSplit ?? false {
+                        Button {
+                            store.swapPanes()
+                            dismiss()
+                        } label: {
+                            Label("上下を入れ替え", systemImage: "arrow.up.arrow.down")
+                        }
+                        Button {
+                            store.closeSplitKeepingFocused()
+                            dismiss()
+                        } label: {
+                            Label("分割を解除（選択中の画面を残す）",
+                                  systemImage: "rectangle")
+                        }
+                    } else {
+                        Text("2分割するには、開いていないタブを長押しして、画面の上半分／下半分へドラッグしてください。")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
                     }
                 }
                 Section("ライブラリ") {

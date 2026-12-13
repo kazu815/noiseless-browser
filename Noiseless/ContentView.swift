@@ -37,6 +37,67 @@ struct MainBrowserView: View {
     @State private var addressText: String = ""
     @State private var showClassroom = false
     @FocusState private var addressFocused: Bool
+    // Long-press-drag split: which inactive tab is being dragged,
+    // where the finger is (in the "browserRoot" coordinate space),
+    // the content area's frame in that space, and the drop zone the
+    // finger is currently over.
+    @State private var dragTabID: UUID?
+    @State private var dragLocation: CGPoint = .zero
+    @State private var contentFrame: CGRect = .zero
+    @State private var dropZone: BrowserStore.SplitDropPosition?
+    @State private var lastDragEndedAt: Date?
+
+    private var draggedTab: BrowserTab? {
+        guard let dragTabID = dragTabID else { return nil }
+        return store.tabs.first(where: { $0.id == dragTabID })
+    }
+
+    private func dragChanged(tab: BrowserTab, location: CGPoint) {
+        if dragTabID != tab.id {
+            dragTabID = tab.id
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+        dragLocation = location
+        let zone = zone(for: location)
+        if zone != dropZone {
+            withAnimation(.easeInOut(duration: 0.18)) { dropZone = zone }
+            if zone != nil {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+        }
+    }
+
+    private func dragEnded(tab: BrowserTab, location: CGPoint) {
+        lastDragEndedAt = Date()
+        let zone = zone(for: location)
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            dragTabID = nil
+            dropZone = nil
+        }
+        if let zone = zone {
+            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+            store.splitWith(draggedTab: tab, position: zone)
+        }
+    }
+
+    /// Chip tap, suppressed right after a drag ends: the tap gesture
+    /// also fires on finger-up after a long-press drag, and selecting
+    /// the dragged tab then would undo the split that was just made.
+    private func tabTapped(_ tab: BrowserTab) {
+        if let ended = lastDragEndedAt, Date().timeIntervalSince(ended) < 0.6 {
+            return
+        }
+        store.selectTab(tab)
+    }
+
+    /// Top/bottom half of the content area; nil while the finger is
+    /// still over the tab/address bars (dropping there cancels).
+    private func zone(for location: CGPoint) -> BrowserStore.SplitDropPosition? {
+        guard contentFrame.height > 0, location.y >= contentFrame.minY else {
+            return nil
+        }
+        return location.y < contentFrame.midY ? .top : .bottom
+    }
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
@@ -51,6 +112,12 @@ struct MainBrowserView: View {
                 progressBar
                 content
                 toolbar
+            }
+            // Drag-split drop preview: both halves outlined, the half
+            // under the finger highlighted with the dragged tab's name.
+            if let dragged = draggedTab {
+                dropPreview(dragged: dragged)
+                floatingDragChip(dragged: dragged)
             }
             // iPad-only floating button at the screen edge.
             if isPad && store.classroomButtonEnabled && !showClassroom {
@@ -91,6 +158,7 @@ struct MainBrowserView: View {
                     .ignoresSafeArea()
             }
         }
+        .coordinateSpace(name: "browserRoot")
         .statusBarHidden(showClassroom)
         .preferredColorScheme(theme.isDark ? .dark : .light)
         .sheet(item: $sheet) { kind in
@@ -139,6 +207,72 @@ struct MainBrowserView: View {
         .onAppear { syncAddress() }
     }
 
+    private func dropPreview(dragged: BrowserTab) -> some View {
+        VStack(spacing: 0) {
+            dropZoneView(position: .top, dragged: dragged)
+            dropZoneView(position: .bottom, dragged: dragged)
+        }
+        .frame(width: contentFrame.width, height: contentFrame.height)
+        .position(x: contentFrame.midX, y: contentFrame.midY)
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+
+    private func dropZoneView(position: BrowserStore.SplitDropPosition,
+                              dragged: BrowserTab) -> some View {
+        let isTarget = dropZone == position
+        return ZStack {
+            Rectangle()
+                .fill(isTarget ? theme.accent.opacity(0.16) : Color.black.opacity(0.10))
+            Rectangle()
+                .strokeBorder(isTarget ? theme.accent : theme.muted.opacity(0.45),
+                              style: StrokeStyle(lineWidth: isTarget ? 2 : 1,
+                                                 dash: isTarget ? [] : [6, 5]))
+                .padding(6)
+            VStack(spacing: 5) {
+                Image(systemName: position == .top
+                      ? "rectangle.tophalf.inset.filled"
+                      : "rectangle.bottomhalf.inset.filled")
+                    .font(.system(size: 20, weight: .medium))
+                Text(isTarget
+                     ? "\(dragged.primary.isStartPage ? "新しいタブ" : dragged.primary.title) を\(position == .top ? "上" : "下")に入れる"
+                     : (position == .top ? "上に入れる" : "下に入れる"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 24)
+            }
+            .foregroundColor(isTarget ? theme.accent : theme.muted)
+            .scaleEffect(isTarget ? 1.04 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isTarget)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func floatingDragChip(dragged: BrowserTab) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "rectangle.split.1x2")
+                .font(.system(size: 11))
+            Text(dragged.primary.isStartPage ? "新しいタブ" : dragged.primary.title)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .frame(maxWidth: 150, alignment: .leading)
+        }
+        .foregroundColor(theme.text)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(theme.surfaceAlt)
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11)
+                .stroke(theme.accent.opacity(0.7), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 5)
+        .scaleEffect(1.05)
+        .position(x: dragLocation.x, y: dragLocation.y - 34)
+        .allowsHitTesting(false)
+        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+    }
+
     private func syncAddress() {
         if !addressFocused {
             addressText = store.focusedPane?.urlString ?? ""
@@ -152,11 +286,28 @@ struct MainBrowserView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(store.tabs) { tab in
-                        TabChipView(tab: tab, isActive: tab.id == store.activeTab?.id)
-                            .environmentObject(store)
+                        TabChipView(
+                            tab: tab,
+                            isActive: tab.id == store.activeTab?.id,
+                            isDraggable: store.canDragSplit(tab),
+                            isBeingDragged: dragTabID == tab.id,
+                            onDragChanged: { location in
+                                dragChanged(tab: tab, location: location)
+                            },
+                            onDragEnded: { location in
+                                dragEnded(tab: tab, location: location)
+                            },
+                            onTap: { tabTapped(tab) }
+                        )
+                        .environmentObject(store)
+                        .transition(.move(edge: .trailing)
+                            .combined(with: .opacity)
+                            .combined(with: .scale(scale: 0.85)))
                     }
                 }
                 .padding(.horizontal, 10)
+                .animation(.spring(response: 0.38, dampingFraction: 0.86),
+                           value: store.tabs.map { $0.id })
             }
             Button {
                 store.newTab()
@@ -168,6 +319,7 @@ struct MainBrowserView: View {
                     .background(theme.surface)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             }
+            .buttonStyle(PressableButtonStyle())
             .padding(.trailing, 10)
         }
         .padding(.vertical, 8)
@@ -211,7 +363,10 @@ struct MainBrowserView: View {
             .padding(.vertical, 9)
             .background(theme.surface)
             .clipShape(Capsule())
-            .overlay(Capsule().stroke(theme.surfaceAlt, lineWidth: 1))
+            .overlay(Capsule().stroke(
+                addressFocused ? theme.accent.opacity(0.65) : theme.surfaceAlt,
+                lineWidth: 1))
+            .animation(.easeInOut(duration: 0.2), value: addressFocused)
 
             if let pane = store.focusedPane, pane.isLoading {
                 Button {
@@ -246,6 +401,7 @@ struct MainBrowserView: View {
                     .progressViewStyle(.linear)
                     .tint(theme.accent)
                     .frame(height: 2)
+                    .animation(.easeOut(duration: 0.25), value: pane.estimatedProgress)
             } else {
                 Color.clear.frame(height: 2)
             }
@@ -267,6 +423,17 @@ struct MainBrowserView: View {
             theme: theme
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear {
+                        contentFrame = geometry.frame(in: .named("browserRoot"))
+                    }
+                    .onChange(of: geometry.frame(in: .named("browserRoot"))) { frame in
+                        contentFrame = frame
+                    }
+            }
+        )
     }
 
     // MARK: Toolbar
@@ -281,13 +448,11 @@ struct MainBrowserView: View {
                 store.focusedPane?.webView.goForward()
             }
             Spacer()
-            toolbarButton(
-                (store.activeTab?.isSplit ?? false)
-                    ? "rectangle.split.1x2.fill" : "rectangle.split.1x2"
-            ) {
-                store.toggleSplit()
-            }
-            Spacer()
+            // No split button: split is created by long-press-dragging
+            // an inactive tab onto the top/bottom half of the content,
+            // and closed from the menu / tab context menu / divider
+            // double-tap (keeping the focused pane, other pane moves
+            // next to this tab in the tab bar).
             if let pane = store.focusedPane {
                 toolbarButton(store.isBookmarked(pane) ? "star.fill" : "star") {
                     store.toggleBookmark(for: pane)
@@ -302,6 +467,7 @@ struct MainBrowserView: View {
                         .foregroundColor(theme.text)
                         .frame(width: 44, height: 40)
                 }
+                .buttonStyle(PressableButtonStyle())
             } else {
                 toolbarButton("square.and.arrow.up", enabled: false) {}
             }
@@ -322,7 +488,9 @@ struct MainBrowserView: View {
                 .font(.system(size: 18))
                 .foregroundColor(enabled ? theme.text : theme.muted.opacity(0.4))
                 .frame(width: 44, height: 40)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(PressableButtonStyle())
         .disabled(!enabled)
     }
 
@@ -345,6 +513,19 @@ struct MainBrowserView: View {
     }
 }
 
+/// Subtle, uniform press feedback (small scale + dim, spring back).
+/// Single accent colour, no gradients: the effect is in the motion,
+/// not in decoration.
+struct PressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .animation(.spring(response: 0.28, dampingFraction: 0.7),
+                       value: configuration.isPressed)
+    }
+}
+
 /// Press feedback for the floating ClassRoom button so a tap is
 /// visibly registered (scale + dim while pressed).
 struct ClassroomButtonStyle: ButtonStyle {
@@ -362,8 +543,40 @@ struct TabChipView: View {
     @EnvironmentObject var store: BrowserStore
     @ObservedObject var tab: BrowserTab
     let isActive: Bool
+    /// Inactive single-pane tabs can be long-press-dragged onto the
+    /// content's top/bottom half to split. The active tab and split
+    /// tabs keep the context menu instead (the two long-press
+    /// interactions would fight each other).
+    var isDraggable: Bool = false
+    var isBeingDragged: Bool = false
+    var onDragChanged: (CGPoint) -> Void = { _ in }
+    var onDragEnded: (CGPoint) -> Void = { _ in }
+    var onTap: () -> Void = {}
 
     var body: some View {
+        chip
+            .opacity(isBeingDragged ? 0.35 : 1)
+            .scaleEffect(isBeingDragged ? 0.94 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.8),
+                       value: isBeingDragged)
+            .animation(.easeInOut(duration: 0.22), value: isActive)
+            .onTapGesture { onTap() }
+            .modifier(TabChipInteraction(
+                isDraggable: isDraggable,
+                isSplit: tab.isSplit,
+                isActive: isActive,
+                onDragChanged: onDragChanged,
+                onDragEnded: onDragEnded,
+                onCloseSplit: { store.closeSplitKeepingFocused() },
+                onSwapPanes: { store.swapPanes() },
+                onCloseTab: { store.closeTab(tab) }
+            ))
+            .accessibilityLabel(isDraggable
+                ? "タブ。長押しして上下にドラッグすると2分割"
+                : "タブ")
+    }
+
+    private var chip: some View {
         HStack(spacing: 6) {
             if tab.isPrivate {
                 Image(systemName: "eyeglasses")
@@ -372,6 +585,7 @@ struct TabChipView: View {
             if tab.isSplit {
                 Image(systemName: "rectangle.split.1x2")
                     .font(.system(size: 11))
+                    .foregroundColor(store.theme.accent)
             }
             PaneTitleLabel(pane: tab.primary)
             if let secondary = tab.secondary {
@@ -390,9 +604,13 @@ struct TabChipView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(store.theme.muted)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(PressableButtonStyle())
+            .disabled(isBeingDragged)
         }
-        .font(.system(size: 13))
+        .font(.system(size: 13, weight: isActive ? .semibold : .regular))
         .foregroundColor(store.theme.text)
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
@@ -402,21 +620,64 @@ struct TabChipView: View {
             RoundedRectangle(cornerRadius: 11)
                 .stroke(isActive ? store.theme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
         )
-        .onTapGesture { store.selectTab(tab) }
-        .contextMenu {
-            Button {
-                store.selectTab(tab)
-                store.toggleSplit()
-            } label: {
-                Label(tab.isSplit ? "分割を解除" : "上下分割にする",
-                      systemImage: "rectangle.split.1x2")
-            }
-            Button(role: .destructive) {
-                store.closeTab(tab)
-            } label: {
-                Label("タブを閉じる", systemImage: "xmark")
+        .contentShape(RoundedRectangle(cornerRadius: 11))
+    }
+}
+
+/// Long-press-then-drag for split creation, or a context menu for
+/// tabs that cannot be dragged. Split into a modifier because the
+/// two interactions are mutually exclusive.
+struct TabChipInteraction: ViewModifier {
+    let isDraggable: Bool
+    let isSplit: Bool
+    let isActive: Bool
+    var onDragChanged: (CGPoint) -> Void
+    var onDragEnded: (CGPoint) -> Void
+    var onCloseSplit: () -> Void
+    var onSwapPanes: () -> Void
+    var onCloseTab: () -> Void
+
+    func body(content: Content) -> some View {
+        if isDraggable {
+            content.gesture(dragGesture)
+        } else {
+            content.contextMenu {
+                if isActive && isSplit {
+                    Button {
+                        onSwapPanes()
+                    } label: {
+                        Label("上下を入れ替え", systemImage: "arrow.up.arrow.down")
+                    }
+                    Button {
+                        onCloseSplit()
+                    } label: {
+                        Label("分割を解除（選択中の画面を残す）",
+                              systemImage: "rectangle")
+                    }
+                }
+                Button(role: .destructive) {
+                    onCloseTab()
+                } label: {
+                    Label("タブを閉じる", systemImage: "xmark")
+                }
             }
         }
+    }
+
+    private var dragGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0,
+                                           coordinateSpace: .named("browserRoot")))
+            .onChanged { value in
+                if case .second(true, let drag) = value, let drag = drag {
+                    onDragChanged(drag.location)
+                }
+            }
+            .onEnded { value in
+                if case .second(true, let drag) = value, let drag = drag {
+                    onDragEnded(drag.location)
+                }
+            }
     }
 }
 
@@ -444,6 +705,7 @@ struct ShieldButton: View {
                 .foregroundColor(pane.shieldOn ? store.theme.accent : store.theme.muted)
                 .frame(width: 34, height: 34)
         }
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel(pane.shieldOn ? "広告ブロック有効" : "広告ブロック無効")
     }
 }
@@ -465,6 +727,13 @@ struct BrowserContainerRepresentable: UIViewControllerRepresentable {
     }
 }
 
+/// Thin split divider with VoiceOver adjust support.
+final class DividerView: UIView {
+    var onAdjust: ((Double) -> Void)?
+    override func accessibilityIncrement() { onAdjust?(0.05) }
+    override func accessibilityDecrement() { onAdjust?(-0.05) }
+}
+
 final class BrowserContainerViewController: UIViewController, UIGestureRecognizerDelegate {
     @MainActor
     private final class Host {
@@ -484,31 +753,49 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
     private var ratio: Double = 0.45
     private var dragging = false
 
-    private let divider = UIView()
+    // Thin divider: just a centred handle, no buttons/label. Split
+    // close lives in the menu / tab context menu, and double-tapping
+    // the divider closes keeping the focused pane.
+    private let divider = DividerView()
     private let handle = UIView()
-    private let swapButton = UIButton(type: .system)
-    private let closeButton = UIButton(type: .system)
-    private let dividerLabel = UILabel()
-    private let dividerHeight: CGFloat = 30
+    private let dividerHeight: CGFloat = 16
+
+    // Split open/close/swap animation bookkeeping. The same
+    // WKWebViews are re-framed with a spring; nothing is recreated
+    // or reloaded, so playback continues through the animation.
+    private var lastPaneOrder: [UUID] = []
+    private var lastFrames: [UUID: CGRect] = [:]
+    private var pendingAnimation = false
+    private var animationFromFrames: [UUID: CGRect] = [:]
+    private var enteringPaneIDs: Set<UUID> = []
+    private var animatingLayout = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         divider.addSubview(handle)
-        divider.addSubview(swapButton)
-        divider.addSubview(closeButton)
-        divider.addSubview(dividerLabel)
         handle.layer.cornerRadius = 2
-        swapButton.setImage(UIImage(systemName: "arrow.up.arrow.down"), for: .normal)
-        closeButton.setImage(UIImage(systemName: "rectangle.on.rectangle.slash"), for: .normal)
-        swapButton.addTarget(self, action: #selector(swapTapped), for: .touchUpInside)
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        dividerLabel.text = "分割中"
-        dividerLabel.font = .systemFont(ofSize: 11)
+        divider.isAccessibilityElement = true
+        divider.accessibilityLabel = "分割バー"
+        divider.accessibilityHint = "ドラッグで比率調整、ダブルタップで分割解除"
+        divider.accessibilityTraits = .adjustable
+        divider.onAdjust = { [weak self] delta in self?.adjustRatio(by: delta) }
         let pan = UIPanGestureRecognizer(target: self, action: #selector(dividerPanned(_:)))
         pan.delegate = self
         pan.cancelsTouchesInView = false
         divider.addGestureRecognizer(pan)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(dividerDoubleTapped))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
+        divider.addGestureRecognizer(doubleTap)
         view.addSubview(divider)
+    }
+
+    private func adjustRatio(by delta: Double) {
+        guard let tab = browserTab, tab.secondary != nil else { return }
+        ratio = min(max(ratio + delta, 0.15), 0.85)
+        tab.splitRatio = ratio
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
     }
 
     func configure(store: BrowserStore, tab: BrowserTab, focusedPaneID: UUID?, theme: ThemePreset) {
@@ -519,6 +806,15 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         if !dragging {
             ratio = min(max(tab.splitRatio, 0.15), 0.85)
         }
+        // Detect a split open/close/swap on this same tab so the next
+        // layout pass animates from the previous frames.
+        let newOrder = tab.panes.map { $0.id }
+        if !lastPaneOrder.isEmpty, newOrder != lastPaneOrder,
+           view.window != nil, view.bounds.height > 0 {
+            pendingAnimation = true
+            animationFromFrames = lastFrames
+            enteringPaneIDs = Set(newOrder).subtracting(lastPaneOrder)
+        }
         // Diff hosts: add new panes, remove closed ones. Existing
         // WKWebViews are never removed/re-added, so no reload.
         let wanted = tab.panes
@@ -528,15 +824,35 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             host.startHosting?.willMove(toParent: nil)
             host.startHosting?.view.removeFromSuperview()
             host.startHosting?.removeFromParent()
-            host.container.removeFromSuperview()
             hosts[id] = nil
+            if pendingAnimation {
+                // The departing pane now lives in the adjacent tab;
+                // fade its old container out over the expanding pane.
+                // Its WKWebView stays inside until that tab is shown
+                // (then it is reparented), so nothing reloads.
+                view.bringSubviewToFront(host.container)
+                UIView.animate(withDuration: 0.28, delay: 0,
+                               options: [.curveEaseOut, .allowUserInteraction],
+                               animations: {
+                    host.container.alpha = 0
+                    host.container.transform = CGAffineTransform(scaleX: 0.985, y: 0.985)
+                }, completion: { _ in
+                    host.container.removeFromSuperview()
+                    host.container.alpha = 1
+                    host.container.transform = .identity
+                })
+            } else {
+                host.container.removeFromSuperview()
+            }
         }
         for pane in wanted where hosts[pane.id] == nil {
             hosts[pane.id] = makeHost(pane: pane, store: store)
         }
-        divider.isHidden = tab.secondary == nil
-        if !divider.isHidden {
+        if tab.secondary != nil {
+            divider.isHidden = false
             view.bringSubviewToFront(divider)
+        } else if !pendingAnimation {
+            divider.isHidden = true
         }
         applyTheme()
         for host in hosts.values { refresh(host: host) }
@@ -548,6 +864,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         host.container.clipsToBounds = true
         let webView = pane.webView
         webView.removeFromSuperview()
+        webView.transform = .identity
         webView.frame = host.container.bounds
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         host.container.addSubview(webView)
@@ -616,44 +933,152 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         guard let theme = theme else { return }
         view.backgroundColor = UIColor(theme.background)
         divider.backgroundColor = UIColor(theme.surface)
-        handle.backgroundColor = UIColor(theme.muted).withAlphaComponent(0.6)
-        swapButton.tintColor = UIColor(theme.text)
-        closeButton.tintColor = UIColor(theme.text)
-        dividerLabel.textColor = UIColor(theme.muted)
+        handle.backgroundColor = dragging
+            ? UIColor(theme.accent)
+            : UIColor(theme.muted).withAlphaComponent(0.6)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard let tab = browserTab else { return }
         let bounds = view.bounds
-        if let secondary = tab.secondary,
-           let top = hosts[tab.primary.id],
-           let bottom = hosts[secondary.id] {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        // Target frames for the current layout.
+        var targets: [UUID: CGRect] = [:]
+        var dividerFrame = divider.frame
+        if let secondary = tab.secondary {
             let available = max(bounds.height - dividerHeight, 100)
             let clamped = min(max(ratio, 0.15), 0.85)
             let topHeight = available * CGFloat(clamped)
-            top.container.frame = CGRect(x: 0, y: 0, width: bounds.width, height: topHeight)
-            divider.frame = CGRect(x: 0, y: topHeight, width: bounds.width, height: dividerHeight)
-            bottom.container.frame = CGRect(
+            targets[tab.primary.id] = CGRect(
+                x: 0, y: 0, width: bounds.width, height: topHeight)
+            dividerFrame = CGRect(
+                x: 0, y: topHeight, width: bounds.width, height: dividerHeight)
+            targets[secondary.id] = CGRect(
                 x: 0, y: topHeight + dividerHeight,
-                width: bounds.width, height: available - topHeight
-            )
-        } else if let host = hosts[tab.primary.id] {
-            host.container.frame = bounds
+                width: bounds.width, height: available - topHeight)
+            divider.accessibilityValue = "\(Int(clamped * 100))パーセント"
+        } else {
+            targets[tab.primary.id] = bounds
         }
-        // Divider internals
-        let dh = divider.bounds.height
-        handle.frame = CGRect(x: 14, y: (dh - 4) / 2, width: 44, height: 4)
-        swapButton.frame = CGRect(x: 70, y: 0, width: 36, height: dh)
-        closeButton.frame = CGRect(x: 110, y: 0, width: 36, height: dh)
-        dividerLabel.sizeToFit()
-        dividerLabel.frame.origin = CGPoint(
-            x: divider.bounds.width - dividerLabel.bounds.width - 14,
-            y: (dh - dividerLabel.bounds.height) / 2
-        )
+
+        if pendingAnimation, !animatingLayout {
+            pendingAnimation = false
+            animatingLayout = true
+            let fromFrames = animationFromFrames
+            let entering = enteringPaneIDs
+            animationFromFrames = [:]
+            enteringPaneIDs = []
+            // Start from previous frames; entering panes slide/fade
+            // in from their side, the staying pane springs to its
+            // new half (or back to full screen on close).
+            for (id, host) in hosts {
+                guard let target = targets[id] else { continue }
+                if let from = fromFrames[id] {
+                    host.container.frame = from
+                    host.container.alpha = 1
+                    host.container.transform = .identity
+                } else if entering.contains(id) {
+                    host.container.frame = target
+                    host.container.alpha = 0
+                    let isTop = tab.primary.id == id
+                    host.container.transform = CGAffineTransform(
+                        translationX: 0, y: isTop ? -28 : 28)
+                } else {
+                    host.container.frame = target
+                }
+            }
+            if tab.secondary != nil {
+                divider.isHidden = false
+                divider.alpha = 0
+                divider.frame = dividerFrame
+                view.bringSubviewToFront(divider)
+            }
+            let panesToNormalize = tab.panes
+            UIView.animate(withDuration: 0.42, delay: 0,
+                           usingSpringWithDamping: 0.88,
+                           initialSpringVelocity: 0.4,
+                           options: [.curveEaseInOut, .allowUserInteraction,
+                                     .beginFromCurrentState],
+                           animations: {
+                for (id, host) in self.hosts {
+                    guard let target = targets[id] else { continue }
+                    host.container.frame = target
+                    host.container.alpha = 1
+                    host.container.transform = .identity
+                }
+                if tab.secondary != nil {
+                    self.divider.alpha = 1
+                    self.divider.frame = dividerFrame
+                } else {
+                    self.divider.alpha = 0
+                }
+            }, completion: { [weak self] _ in
+                guard let strongSelf = self else { return }
+                strongSelf.animatingLayout = false
+                if strongSelf.browserTab?.secondary == nil {
+                    strongSelf.divider.isHidden = true
+                    strongSelf.divider.alpha = 1
+                }
+                // Final geometry reconciliation once frames settle:
+                // transforms/insets/zoom reset + JS resize, so the
+                // page and its touch targets match the pane exactly.
+                panesToNormalize.forEach { $0.normalizeLayout() }
+                strongSelf.view.setNeedsLayout()
+            })
+        } else if !animatingLayout {
+            for (id, host) in hosts {
+                guard let target = targets[id] else { continue }
+                host.container.transform = .identity
+                host.container.alpha = 1
+                host.container.frame = target
+            }
+            if tab.secondary != nil {
+                divider.frame = dividerFrame
+            }
+        }
+
+        lastPaneOrder = tab.panes.map { $0.id }
+        lastFrames = targets
+
+        // Divider internals: handle centred, wider + accent while
+        // dragging for a clear grip affordance.
+        let dh = divider.bounds.height > 0 ? divider.bounds.height : dividerHeight
+        let handleWidth: CGFloat = dragging ? 64 : 48
+        handle.frame = CGRect(
+            x: (divider.bounds.width - handleWidth) / 2,
+            y: (dh - 4) / 2, width: handleWidth, height: 4)
+        handle.layer.cornerRadius = 2
+
+        // Pin each WKWebView exactly to its container with identity
+        // transform and zero bounds origin. Relying on autoresizing
+        // alone let frame/bounds drift accumulate across split
+        // transitions, which showed up as shifted layout and touch
+        // positions. Skipped mid-animation, where autoresizing
+        // follows the animated container frame.
+        if !animatingLayout {
+            for host in hosts.values {
+                let webView = host.pane.webView
+                if webView.superview === host.container {
+                    webView.transform = .identity
+                    if webView.frame != host.container.bounds {
+                        webView.frame = host.container.bounds
+                    }
+                    if webView.bounds.origin != .zero {
+                        webView.bounds.origin = .zero
+                    }
+                }
+                if let startView = host.startHosting?.view,
+                   startView.frame != host.container.bounds {
+                    startView.frame = host.container.bounds
+                }
+            }
+        }
+
         // Error labels pinned to pane bottom
         for host in hosts.values {
-            let w = host.container.bounds.width - 24
+            let w = max(host.container.bounds.width - 24, 0)
             let size = host.errorLabel.sizeThatFits(CGSize(width: w, height: 80))
             host.errorLabel.frame = CGRect(
                 x: 12,
@@ -665,12 +1090,28 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         }
     }
 
+    override func viewWillTransition(to size: CGSize,
+                                     with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            // Rotation / window resize: reconcile geometry + page
+            // layout for the new size (same drift class as unsplit).
+            self?.browserTab?.panes.forEach { $0.normalizeLayout() }
+            self?.view.setNeedsLayout()
+        }
+    }
+
     @objc private func dividerPanned(_ gesture: UIPanGestureRecognizer) {
         guard let tab = browserTab, tab.secondary != nil else { return }
         let available = max(view.bounds.height - dividerHeight, 100)
         switch gesture.state {
         case .began:
             dragging = true
+            applyTheme()
+            UIView.animate(withDuration: 0.18) {
+                self.view.setNeedsLayout()
+                self.view.layoutIfNeeded()
+            }
         case .changed:
             // Move frames directly; no SwiftUI state changes mid-drag,
             // so the divider tracks the finger smoothly and stays visible.
@@ -682,17 +1123,21 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         case .ended, .cancelled, .failed:
             dragging = false
             tab.splitRatio = ratio
+            applyTheme()
+            UIView.animate(withDuration: 0.18) {
+                self.view.setNeedsLayout()
+                self.view.layoutIfNeeded()
+            }
+            // Let pages recompute layout for the final pane sizes.
+            tab.panes.forEach { $0.normalizeLayout() }
         default:
             break
         }
     }
 
-    @objc private func swapTapped() { store?.swapPanes() }
-
-    @objc private func closeTapped() {
-        if let pane = store?.focusedPane {
-            store?.closeSplit(keeping: pane)
-        }
+    @objc private func dividerDoubleTapped() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        store?.closeSplitKeepingFocused()
     }
 
     @objc private func paneTapped(_ gesture: UITapGestureRecognizer) {
@@ -707,17 +1152,6 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
     }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                           shouldReceive touch: UITouch) -> Bool {
-        // The divider drag must not steal taps meant for its buttons:
-        // that made 「分割解除」 need a second press to register.
-        if gestureRecognizer is UIPanGestureRecognizer,
-           touch.view === swapButton || touch.view === closeButton {
-            return false
-        }
-        return true
-    }
 }
 
 // MARK: - Start page
@@ -729,7 +1163,9 @@ struct StartPageView: View {
     private let favorites: [(String, String, String)] = [
         ("YouTube", "https://www.youtube.com", "play.rectangle"),
         ("Google", "https://www.google.com", "magnifyingglass"),
-        ("X", "https://x.com", "at"),
+        // /explore is readable logged-out (behind the hidden login
+        // modal); x.com root redirects straight to the login flow.
+        ("X", "https://x.com/explore", "at"),
         ("Wikipedia", "https://ja.wikipedia.org", "book"),
         ("GitHub", "https://github.com", "chevron.left.forwardslash.chevron.right"),
         ("DeepL", "https://www.deepl.com/translator", "character.book.closed"),
@@ -784,10 +1220,19 @@ struct StartPageView: View {
                                 .padding(.vertical, 16)
                                 .background(store.theme.surface)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16)
+                                        .stroke(store.theme.surfaceAlt, lineWidth: 1)
+                                )
                             }
+                            .buttonStyle(PressableButtonStyle())
                         }
                     }
                 }
+
+                Text("2分割: 開いていないタブを長押しして、画面の上半分／下半分へドラッグ")
+                    .font(.system(size: 12))
+                    .foregroundColor(store.theme.muted)
             }
             .padding(22)
         }

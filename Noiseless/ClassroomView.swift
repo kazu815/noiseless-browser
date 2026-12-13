@@ -2,16 +2,18 @@ import SwiftUI
 import UIKit
 import PhotosUI
 
-/// iPad-only "ClassRoom" screen. The frame artwork (1179x819) is stretched
-/// edge-to-edge over the whole screen so there is no letterbox band; the
-/// transparent center shows the original background color (245,245,245),
-/// an optional pasted image (pinch to zoom / two-finger move), and freehand
-/// drawing (one finger, thin smooth black line). The frame always stays on
-/// top of the image and the drawing.
+/// iPad-only "ClassRoom" screen. The frame is drawn entirely with
+/// SwiftUI shapes / SF Symbols / text (see ClassroomFrameView) in a
+/// 1179x819 reference coordinate space, stretched edge-to-edge over the
+/// whole screen so there is no letterbox band and it stays sharp at any
+/// iPad resolution. The center shows the background color (245,245,245),
+/// an optional pasted image (pinch to zoom / two-finger move), and
+/// freehand drawing (one finger, thin smooth black line). The frame
+/// always stays on top of the image and the drawing.
 struct ClassroomView: View {
     var onClose: () -> Void
 
-    @AppStorage("classroomTitle") private var title: String = ""
+    @AppStorage("classroomTitle") private var title: String = "4 Skills Extras"
     @AppStorage("classroomName") private var name: String = ""
     @State private var pickedItem: PhotosPickerItem?
     @State private var showPicker = false
@@ -21,8 +23,10 @@ struct ClassroomView: View {
 
     private enum Field { case title, name }
 
-    // Reference artwork size; all coordinates below are in this space and
-    // scaled independently on X/Y so the frame touches every screen edge.
+    // Reference artwork size; all coordinates below are in this space.
+    // Positions scale independently on X/Y so the frame touches every
+    // screen edge; glyph/font sizes use the smaller scale so nothing is
+    // distorted when the aspect ratio differs from the reference.
     private let refW: CGFloat = 1179
     private let refH: CGFloat = 819
     private let bg = Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 245.0 / 255.0)
@@ -31,78 +35,72 @@ struct ClassroomView: View {
         GeometryReader { geo in
             let sx = geo.size.width / refW
             let sy = geo.size.height / refH
+            let s = min(sx, sy)
             ZStack(alignment: .topLeading) {
                 bg.ignoresSafeArea()
 
                 // Pasted image + drawing, clipped to the canvas area
-                // (x 0-1137, y 90-799 in reference space).
+                // (x 0-1137, y 86-799 in reference space).
                 ClassroomCanvasRepresentable(
                     image: pastedImage,
                     controller: canvasController,
                     onLongPress: { showPicker = true }
                 )
-                .frame(width: 1137 * sx, height: 709 * sy)
-                .offset(x: 0, y: 90 * sy)
+                .frame(width: 1137 * sx, height: 713 * sy)
+                .offset(x: 0, y: 86 * sy)
                 .clipped()
 
-                // Frame artwork, always frontmost over image/drawing.
-                if let frame = ClassroomAsset.image {
-                    Image(uiImage: frame)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .allowsHitTesting(false)
-                }
+                // Vector frame, always frontmost over image/drawing.
+                ClassroomFrameView(size: geo.size)
+                    .allowsHitTesting(false)
 
-                statusBar(sx: sx, sy: sy)
-
-                // Editable title where "4 Skills Extras" used to be.
+                // Editable title next to the 「+」.
                 TextField("", text: $title)
-                    .font(.system(size: 16 * sy, weight: .medium))
+                    .font(.system(size: 17 * s))
                     .foregroundColor(Color.black.opacity(0.85))
                     .multilineTextAlignment(.leading)
                     .autocorrectionDisabled()
                     .focused($focusedField, equals: .title)
-                    .frame(width: 230 * sx, height: 42 * sy, alignment: .leading)
-                    .offset(x: 118 * sx, y: 38 * sy)
+                    .frame(width: 240 * sx, height: 34 * sy, alignment: .leading)
+                    .offset(x: 120 * sx, y: 40 * sy)
 
                 // Editable name on the blue button, white and centered.
-                TextField("", text: $name)
-                    .font(.system(size: 14 * sy, weight: .medium))
+                TextField("", text: $name, prompt: Text("名前").foregroundColor(Color.white.opacity(0.75)))
+                    .font(.system(size: 14.5 * s, weight: .medium))
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
                     .autocorrectionDisabled()
                     .focused($focusedField, equals: .name)
-                    .frame(width: 150 * sx, height: 37 * sy)
+                    .frame(width: 150 * sx, height: 28 * sy)
                     .offset(x: 978 * sx, y: 96 * sy)
 
-                // Invisible tap target over the artwork's 「閉じる」.
+                // Invisible tap target over the frame's 「閉じる」.
                 Button(action: onClose) {
                     Color.clear
-                        .frame(width: 60 * sx, height: 62 * sy)
+                        .frame(width: 60 * sx, height: 58 * sy)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .offset(x: 0, y: 28 * sy)
                 .accessibilityLabel("閉じる")
 
-                // Invisible tap targets over the artwork's 「取り消し」/
-                // 「やり直し」 (reference x ~925-980 / 980-1035, y 28-90).
+                // Invisible tap targets over the frame's 「取り消し」/
+                // 「やり直し」 (reference x ~931-980 / 981-1030, y 28-86).
                 Button(action: { canvasController.undo() }) {
                     Color.clear
-                        .frame(width: 55 * sx, height: 62 * sy)
+                        .frame(width: 49 * sx, height: 58 * sy)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .offset(x: 925 * sx, y: 28 * sy)
+                .offset(x: 931 * sx, y: 28 * sy)
                 .accessibilityLabel("取り消し")
                 Button(action: { canvasController.redo() }) {
                     Color.clear
-                        .frame(width: 55 * sx, height: 62 * sy)
+                        .frame(width: 49 * sx, height: 58 * sy)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .offset(x: 980 * sx, y: 28 * sy)
+                .offset(x: 981 * sx, y: 28 * sy)
                 .accessibilityLabel("やり直し")
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -119,39 +117,6 @@ struct ClassroomView: View {
                 }
             }
         }
-    }
-
-    /// Reproduces the erased status strip: current time/date + "ClassRoom"
-    /// on the left, signal/wifi/battery glyphs on the right, in the same
-    /// light band the artwork already has (no visible seam).
-    private func statusBar(sx: CGFloat, sy: CGFloat) -> some View {
-        TimelineView(.periodic(from: .now, by: 20)) { context in
-            HStack(spacing: 6 * sx) {
-                Text(Self.statusText(for: context.date))
-                    .font(.system(size: 13 * sy, weight: .semibold))
-                    .foregroundColor(.black)
-                Text("ClassRoom")
-                    .font(.system(size: 13 * sy, weight: .semibold))
-                    .foregroundColor(.black)
-                Spacer()
-                Image(systemName: "wifi")
-                    .font(.system(size: 12 * sy, weight: .semibold))
-                    .foregroundColor(.black)
-                Image(systemName: "battery.100")
-                    .font(.system(size: 14 * sy))
-                    .foregroundColor(.black)
-            }
-            .padding(.horizontal, 14 * sx)
-            .frame(height: 27 * sy)
-        }
-        .allowsHitTesting(false)
-    }
-
-    private static func statusText(for date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "ja_JP")
-        f.dateFormat = "H:mm  M月d日(E)"
-        return f.string(from: date)
     }
 }
 
