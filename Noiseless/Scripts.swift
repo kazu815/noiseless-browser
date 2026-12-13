@@ -11,7 +11,7 @@ enum Scripts {
     (function() {
       if (window.__noiselessOverlayGuard) return;
       window.__noiselessOverlayGuard = true;
-      if (/(^|\.)youtube\.com$/.test(location.hostname)) return;
+      if (/(^|\\.)youtube\\.com$/.test(location.hostname)) return;
       var removed = 0;
       function report(n) {
         try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:n, kind:'overlay'}); } catch(e) {}
@@ -188,7 +188,7 @@ enum Scripts {
     (function() {
       if (window.__noiselessPR) return;
       window.__noiselessPR = true;
-      if (/(^|\.)youtube\.com$/.test(location.hostname)) return;
+      if (/(^|\\.)youtube\\.com$/.test(location.hostname)) return;
       var LABELS = ['PR', '広告', 'スポンサー', 'Sponsored', 'SPONSORED',
                     'プロモーション', 'タイアップ', 'AD', 'Ads'];
       function report(n) {

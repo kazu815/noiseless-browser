@@ -12,14 +12,6 @@ targets:
     sources:
       - path: Noiseless
       - path: Assets.xcassets
-    preBuildScripts:
-      - name: Diagnose build errors
-        script: |
-          if [ -n "$NOISELESS_DIAG" ]; then exit 0; fi
-          export NOISELESS_DIAG=1
-          xcodebuild -project "$SRCROOT/Noiseless.xcodeproj" -scheme Noiseless -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/noiseless-diag-dd CODE_SIGNING_ALLOWED=NO build > /tmp/noiseless-diag.log 2>&1 || true
-          grep -E "error:" /tmp/noiseless-diag.log | head -30 | while IFS= read -r line; do echo "::error::$line"; done
-          exit 0
     info:
       path: Noiseless/Info.plist
       properties:
