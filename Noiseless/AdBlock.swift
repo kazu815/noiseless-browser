@@ -117,6 +117,8 @@ enum AdBlockDomains {
         ".masthead-ad", "#masthead-ad", "tp-yt-paper-dialog[aria-label*='ad']",
         "[data-testid='placementTracking']", "[data-ad-preview]",
         ".sponsored-content", ".sponsored-post", "[data-sponsored]",
+        "[class*='sponsored']", "[class*='pr-card']", "[class*='native-ad']",
+        "[data-pr]", ".pr-banner", "#pr-banner",
         ".promoted-tweet", "[data-promoted]", ".ad-container",
         "#ad-container", ".ad-wrapper", "#ad-wrapper", ".ad-slot",
         "#ad-slot", ".ad-unit", ".adunit", "[class^='ad-']",
@@ -136,7 +138,7 @@ final class AdBlockManager {
         compiling = true
         let json = Self.ruleListJSON()
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "noiseless.blocklist.v1",
+            forIdentifier: "noiseless.blocklist.v2",
             encodedContentRuleList: json
         ) { [weak self] list, error in
             DispatchQueue.main.async {

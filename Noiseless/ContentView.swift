@@ -18,7 +18,11 @@ struct ContentView: View {
     var body: some View {
         Group {
             if let tab = store.activeTab, let pane = store.focusedPane {
+                // .id(tab.id): force a fresh view tree per tab. Without it
+                // SwiftUI reuses the previous tab's UIViewRepresentable and
+                // the old WKWebView stays on screen after switching/search.
                 MainBrowserView(tab: tab, pane: pane)
+                    .id(tab.id)
             } else {
                 Color.black.ignoresSafeArea()
             }
@@ -34,6 +38,7 @@ struct MainBrowserView: View {
     @ObservedObject var pane: WebPane
     @State private var sheet: SheetKind?
     @State private var addressText: String = ""
+    @State private var dragStartRatio: Double?
     @FocusState private var addressFocused: Bool
 
     private var theme: ThemePreset { store.theme }
@@ -218,15 +223,18 @@ struct MainBrowserView: View {
                 GeometryReader { geo in
                     let dividerHeight: CGFloat = 30
                     let available = max(geo.size.height - dividerHeight, 100)
-                    let topHeight = available * CGFloat(tab.splitRatio)
+                    // Always clamp so neither pane can swallow the divider.
+                    let ratio = min(max(tab.splitRatio, 0.18), 0.82)
+                    let topHeight = available * CGFloat(ratio)
                     VStack(spacing: 0) {
                         PaneView(pane: tab.primary)
-                            .frame(height: topHeight)
+                            .frame(width: geo.size.width, height: topHeight)
                         splitDivider(tab: tab, available: available)
-                            .frame(height: dividerHeight)
+                            .frame(width: geo.size.width, height: dividerHeight)
                         PaneView(pane: secondary)
-                            .frame(height: available - topHeight)
+                            .frame(width: geo.size.width, height: available - topHeight)
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
             } else {
                 PaneView(pane: tab.primary)
@@ -263,13 +271,23 @@ struct MainBrowserView: View {
                 .foregroundColor(theme.muted)
         }
         .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.surface)
+        .contentShape(Rectangle())
         .gesture(
-            DragGesture()
+            DragGesture(minimumDistance: 4)
                 .onChanged { value in
-                    let ratio = Double((available * CGFloat(tab.splitRatio) + value.translation.height) / available)
-                    tab.splitRatio = min(max(ratio, 0.22), 0.78)
+                    // Anchor to the ratio at drag start. Using the live
+                    // ratio + full translation made the divider run away
+                    // to the edge and become impossible to grab back.
+                    if dragStartRatio == nil {
+                        dragStartRatio = min(max(tab.splitRatio, 0.18), 0.82)
+                    }
+                    let start = dragStartRatio ?? 0.45
+                    let ratio = start + Double(value.translation.height / available)
+                    tab.splitRatio = min(max(ratio, 0.18), 0.82)
                 }
+                .onEnded { _ in dragStartRatio = nil }
         )
     }
 
@@ -452,7 +470,12 @@ struct PaneView: View {
 
     var body: some View {
         ZStack {
+            // .id(pane.id) is essential: UIViewRepresentable cannot swap
+            // its UIView in updateUIView, so a pane change must recreate it,
+            // otherwise the previous pane's web view remains visible.
             WebViewRepresentable(pane: pane)
+                .id(pane.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             if pane.isStartPage {
                 StartPageView(pane: pane)
             }
@@ -476,13 +499,13 @@ struct PaneView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
         .overlay(
-            RoundedRectangle(cornerRadius: inSplit ? 14 : 0)
+            Rectangle()
                 .stroke(isFocused && inSplit ? store.theme.accent.opacity(0.7) : Color.clear,
                         lineWidth: 1.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: inSplit ? 14 : 0))
-        .padding(inSplit ? 6 : 0)
         .simultaneousGesture(TapGesture().onEnded {
             store.focusedPaneID = pane.id
         })

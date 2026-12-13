@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Generate a simple 1024x1024 app icon (stdlib only).
 
-Dark charcoal background with a mint shield-ish ring and a diagonal slash,
-matching the Noiseless default theme. No gradients, no emoji.
+Design: dark charcoal background, four mint vertical bars (a sound
+waveform) cut by a single diagonal slash in the background color —
+"noiseless" in one geometric motif. Flat colors only, no gradients.
 """
 import math
 import os
@@ -10,24 +11,35 @@ import struct
 import zlib
 
 SIZE = 1024
-BG = (16, 19, 18)        # #101312
+BG = (16, 19, 18)         # #101312
 ACCENT = (143, 208, 178)  # #8fd0b2
-SURFACE = (32, 38, 35)
+
+# Waveform bars: (center_x, half_height). Rounded caps via segment distance.
+BAR_HALF_WIDTH = 46
+BARS = [
+    (272, 150),
+    (432, 268),
+    (592, 196),
+    (752, 320),
+]
+CENTER_Y = SIZE / 2
+SLASH_HALF_WIDTH = 40
+
+
+def dist_to_segment(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    length_sq = dx * dx + dy * dy
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / length_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
 def pixel(x, y):
-    cx, cy = SIZE / 2, SIZE / 2
-    dx, dy = x - cx, y - cy
-    dist = math.hypot(dx, dy)
-    # Outer ring
-    if 330 < dist < 392:
-        return ACCENT
-    # Inner disc
-    if dist <= 330:
-        # Diagonal slash (blocked / quiet motif)
-        if abs(dx + dy) < 46 and dist < 330:
+    # Diagonal slash (top-right to bottom-left) cuts through everything.
+    if dist_to_segment(x, y, 800, 224, 224, 800) < SLASH_HALF_WIDTH:
+        return BG
+    for cx, half_h in BARS:
+        if dist_to_segment(x, y, cx, CENTER_Y - half_h, cx, CENTER_Y + half_h) <= BAR_HALF_WIDTH:
             return ACCENT
-        return SURFACE
     return BG
 
 

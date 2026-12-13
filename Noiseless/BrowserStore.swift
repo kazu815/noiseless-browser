@@ -84,7 +84,8 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         }
         let controller = config.userContentController
         controller.add(messageHandler, contentWorld: .defaultClient, name: "noiseless")
-        for source in [Scripts.overlayGuard, Scripts.youtubeGuard, Scripts.mediaWatcher] {
+        for source in [Scripts.overlayGuard, Scripts.youtubeGuard,
+                       Scripts.mediaWatcher, Scripts.prCardGuard] {
             controller.addUserScript(WKUserScript(
                 source: source,
                 injectionTime: .atDocumentEnd,
@@ -92,6 +93,14 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
                 in: .defaultClient
             ))
         }
+        // Page-world script (no message handler is exposed there) so
+        // requestFullscreen can be kept inside the split pane.
+        controller.addUserScript(WKUserScript(
+            source: Scripts.fullscreenGuard,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        ))
         if let list = AdBlockManager.shared.compiledList {
             controller.add(list)
         }
@@ -160,8 +169,51 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         }
     }
 
+    /// True while this pane is one half of a split tab.
+    private(set) var inSplitLayout = false
+
+    /// Video-heavy sites keep their mobile layout in split view;
+    /// forcing desktop UA + zoom there tends to break the player.
+    private var splitDesktopExcluded: Bool {
+        let h = host.lowercased()
+        return ["youtube.com", "youtu.be", "nicovideo.jp", "twitch.tv",
+                "netflix.com", "abema.tv", "tver.jp"].contains {
+            h == $0 || h.hasSuffix("." + $0)
+        }
+    }
+
+    /// In split view the pane is short, so pages feel crushed. Use a
+    /// desktop UA plus a smaller page zoom: the layout viewport becomes
+    /// wider in CSS pixels, so sites render their roomy PC layout
+    /// scaled to fit the pane instead of a squashed mobile layout.
+    func setSplitLayout(_ on: Bool) {
+        guard inSplitLayout != on else { return }
+        inSplitLayout = on
+        updateUserAgent()
+        applyZoom()
+        pushSplitFlagToPage()
+        if currentURL != nil {
+            webView.reload()
+        }
+    }
+
+    private func pushSplitFlagToPage() {
+        webView.evaluateJavaScript(
+            "window.__noiselessSplit = \(inSplitLayout ? "true" : "false");",
+            in: nil, in: .page, completionHandler: nil
+        )
+    }
+
+    private func updateUserAgent() {
+        let desktop = desktopSite || (inSplitLayout && !splitDesktopExcluded)
+        webView.customUserAgent = desktop
+            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+            : nil
+    }
+
     func applyZoom() {
-        webView.pageZoom = CGFloat(zoom)
+        let factor = (inSplitLayout && !splitDesktopExcluded) ? 0.62 : 1.0
+        webView.pageZoom = CGFloat(zoom * factor)
     }
 
     func applyTextScale() {
@@ -172,9 +224,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     }
 
     func applyDesktopSite() {
-        webView.customUserAgent = desktopSite
-            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-            : nil
+        updateUserAgent()
         webView.reload()
     }
 }
@@ -293,6 +343,7 @@ extension WebPane: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         applyZoom()
+        pushSplitFlagToPage()
         if textScale != 100 { applyTextScale() }
         if !isPrivate, let url = webView.url,
            url.scheme == "http" || url.scheme == "https" {
@@ -519,11 +570,14 @@ final class BrowserStore: ObservableObject {
         guard let tab = activeTab else { return }
         if tab.isSplit {
             tab.secondary = nil
+            tab.primary.setSplitLayout(false)
             focusedPaneID = tab.primary.id
         } else {
             let pane = WebPane(isPrivate: tab.isPrivate)
             wire(pane)
             tab.secondary = pane
+            tab.primary.setSplitLayout(true)
+            pane.setSplitLayout(true)
             focusedPaneID = pane.id
         }
         objectWillChange.send()
@@ -544,13 +598,16 @@ final class BrowserStore: ObservableObject {
         guard let tab = activeTab, tab.isSplit else { return }
         if pane.id == tab.primary.id {
             tab.secondary = nil
+            tab.primary.setSplitLayout(false)
             focusedPaneID = tab.primary.id
         } else if let secondary = tab.secondary, let url = secondary.currentURL {
             tab.secondary = nil
+            tab.primary.setSplitLayout(false)
             tab.primary.load(url)
             focusedPaneID = tab.primary.id
         } else {
             tab.secondary = nil
+            tab.primary.setSplitLayout(false)
             focusedPaneID = tab.primary.id
         }
         objectWillChange.send()

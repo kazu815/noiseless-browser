@@ -128,6 +128,170 @@ enum Scripts {
     })();
     """
 
+    /// Hides native-ad "PR" cards (e.g. Game8): a small badge whose exact
+    /// text is PR / 広告 / Sponsored etc., plus the article-style card
+    /// around it. Conservative: only hides a bounded card that contains
+    /// an image and a link, never a whole list or page section.
+    static let prCardGuard = """
+    (function() {
+      if (window.__noiselessPR) return;
+      window.__noiselessPR = true;
+      var LABELS = ['PR', '広告', 'スポンサー', 'Sponsored', 'SPONSORED',
+                    'プロモーション', 'タイアップ', 'AD', 'Ads'];
+      function report(n) {
+        try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:n, kind:'pr'}); } catch(e) {}
+      }
+      function isBadge(el) {
+        if (!el || el.children.length > 0) return false;
+        var t = (el.textContent || '').trim();
+        if (LABELS.indexOf(t) === -1) return false;
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.width < 90 && r.height > 0 && r.height < 40;
+      }
+      function cardFor(badge) {
+        var vw = window.innerWidth || 390;
+        var node = badge.parentElement;
+        var best = null;
+        for (var depth = 0; depth < 7 && node && node !== document.body; depth++) {
+          var r = node.getBoundingClientRect();
+          var hasImg = !!node.querySelector('img');
+          var hasLink = !!node.querySelector('a[href]');
+          var textLen = (node.textContent || '').trim().length;
+          if (hasImg && hasLink && r.width >= vw * 0.45 &&
+              r.height >= 50 && r.height <= 440 && textLen <= 320) {
+            best = node;
+          }
+          // Stop climbing once the container is clearly a list/section:
+          // much taller than a card, or holding several images.
+          if (r.height > 520 || node.querySelectorAll('img').length > 3) break;
+          node = node.parentElement;
+        }
+        return best;
+      }
+      function sweep() {
+        var count = 0;
+        var els = document.querySelectorAll('span, div, p, small, em, i, b, a, li');
+        els.forEach(function(el) {
+          try {
+            if (!isBadge(el)) return;
+            var card = cardFor(el);
+            if (card && card.style.display !== 'none') {
+              card.style.setProperty('display', 'none', 'important');
+              count++;
+            }
+          } catch(e) {}
+        });
+        // Class/id based native-ad markers with word boundaries, so
+        // "price"/"profile" etc. are not caught.
+        document.querySelectorAll('[class*="sponsored"], [class*="pr-card"], [class*="native-ad"], [data-sponsored], [data-pr]').forEach(function(el) {
+          try {
+            var r = el.getBoundingClientRect();
+            if (r.height > 0 && r.height <= 520 && el.style.display !== 'none') {
+              el.style.setProperty('display', 'none', 'important');
+              count++;
+            }
+          } catch(e) {}
+        });
+        if (count > 0) report(count);
+      }
+      var scheduled = false;
+      function schedule() {
+        if (scheduled) return;
+        scheduled = true;
+        setTimeout(function() { scheduled = false; sweep(); }, 400);
+      }
+      new MutationObserver(schedule).observe(document.documentElement, {childList: true, subtree: true});
+      setInterval(sweep, 3000);
+      sweep();
+    })();
+    """
+
+    /// Runs in the PAGE world (no native bridge is exposed there).
+    /// While split-screen is on (window.__noiselessSplit, set by native
+    /// code), element fullscreen is faked with CSS fixed positioning,
+    /// which fills the WKWebView — i.e. exactly the split pane — instead
+    /// of taking over the whole screen via native fullscreen.
+    static let fullscreenGuard = """
+    (function() {
+      if (window.__noiselessFS) return;
+      window.__noiselessFS = true;
+      var fakeEl = null;
+      var saved = null;
+      var origReq = Element.prototype.requestFullscreen;
+      var origWebkitReq = Element.prototype.webkitRequestFullscreen;
+      var origExit = document.exitFullscreen;
+      var origWebkitExit = document.webkitExitFullscreen;
+      var origVideoEnter = HTMLVideoElement.prototype.webkitEnterFullscreen;
+      function enter(el) {
+        if (fakeEl === el) return;
+        exit();
+        fakeEl = el;
+        saved = el.getAttribute('style');
+        var st = el.style;
+        st.setProperty('position', 'fixed', 'important');
+        st.setProperty('top', '0', 'important');
+        st.setProperty('left', '0', 'important');
+        st.setProperty('right', '0', 'important');
+        st.setProperty('bottom', '0', 'important');
+        st.setProperty('width', '100%', 'important');
+        st.setProperty('height', '100%', 'important');
+        st.setProperty('max-width', 'none', 'important');
+        st.setProperty('max-height', 'none', 'important');
+        st.setProperty('margin', '0', 'important');
+        st.setProperty('background', '#000', 'important');
+        st.setProperty('z-index', '2147483647', 'important');
+        var v = el.tagName === 'VIDEO' ? el : el.querySelector('video');
+        if (v) {
+          v.style.setProperty('width', '100%', 'important');
+          v.style.setProperty('height', '100%', 'important');
+        }
+        try { document.dispatchEvent(new Event('fullscreenchange')); } catch(e) {}
+      }
+      function exit() {
+        if (!fakeEl) return;
+        if (saved === null) fakeEl.removeAttribute('style');
+        else fakeEl.setAttribute('style', saved);
+        fakeEl = null; saved = null;
+        try { document.dispatchEvent(new Event('fullscreenchange')); } catch(e) {}
+      }
+      try {
+        Object.defineProperty(document, 'fullscreenElement', {
+          configurable: true,
+          get: function() { return fakeEl; }
+        });
+      } catch(e) {}
+      Element.prototype.requestFullscreen = function() {
+        if (window.__noiselessSplit) { enter(this); return Promise.resolve(); }
+        return origReq ? origReq.apply(this, arguments) : Promise.resolve();
+      };
+      if (origWebkitReq) {
+        Element.prototype.webkitRequestFullscreen = function() {
+          if (window.__noiselessSplit) { enter(this); return; }
+          return origWebkitReq.apply(this, arguments);
+        };
+      }
+      if (origVideoEnter) {
+        HTMLVideoElement.prototype.webkitEnterFullscreen = function() {
+          if (window.__noiselessSplit) {
+            enter(this.closest('.html5-video-player') || this.parentElement || this);
+            return;
+          }
+          return origVideoEnter.apply(this, arguments);
+        };
+      }
+      document.exitFullscreen = function() {
+        if (fakeEl) { exit(); return Promise.resolve(); }
+        return origExit ? origExit.apply(document, arguments) : Promise.resolve();
+      };
+      if (origWebkitExit) {
+        document.webkitExitFullscreen = function() {
+          if (fakeEl) { exit(); return; }
+          return origWebkitExit.apply(document, arguments);
+        };
+      }
+    })();
+    """
+
     /// Extract visible text nodes for translation. Returns a JSON string
     /// array via the evaluateJavaScript result.
     static let extractTextNodes = """
