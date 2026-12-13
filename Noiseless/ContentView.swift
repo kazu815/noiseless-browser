@@ -511,9 +511,9 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         host.cancellable = pane.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak host] _ in
-                guard let self = self, let host = host else { return }
+                guard let strongSelf = self, let host = host else { return }
                 // objectWillChange fires before values change; defer.
-                DispatchQueue.main.async { self.refresh(host: host) }
+                DispatchQueue.main.async { strongSelf.refresh(host: host) }
             }
         return host
     }

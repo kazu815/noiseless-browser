@@ -140,9 +140,9 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
                 // whole SwiftUI tree and makes split view feel sluggish.
                 let value = view.estimatedProgress
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if abs(self.estimatedProgress - value) > 0.03 || value >= 1 {
-                        self.estimatedProgress = value
+                    guard let strongSelf = self else { return }
+                    if abs(strongSelf.estimatedProgress - value) > 0.03 || value >= 1 {
+                        strongSelf.estimatedProgress = value
                     }
                 }
             },
@@ -651,7 +651,7 @@ final class BrowserStore: ObservableObject {
 
     private func recordHistory(url: String, title: String) {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let strongSelf = self else { return }
             self.history.removeAll(where: { $0.url == url })
             self.history.insert(
                 HistoryEntry(title: title.isEmpty ? url : title, url: url, date: Date()),
