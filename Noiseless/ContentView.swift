@@ -465,7 +465,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         // WKWebViews are never removed/re-added, so no reload.
         let wanted = tab.panes
         let wantedIDs = Set(wanted.map { $0.id })
-        for (id, host) in hosts where !wantedIDs.contains(id) {
+        for (id, host) in hosts.filter({ !wantedIDs.contains($0.key) }) {
             host.cancellable?.cancel()
             host.startHosting?.willMove(toParent: nil)
             host.startHosting?.view.removeFromSuperview()
