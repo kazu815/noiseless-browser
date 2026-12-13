@@ -1,0 +1,9 @@
+build/
+DerivedData/
+*.ipa
+*.ipa.sha256
+build.log
+Assets.xcassets/AppIcon.appiconset/icon-1024.png
+Noiseless.xcodeproj/
+xcuserdata/
+.DS_Store

@@ -1,0 +1,55 @@
+name: Noiseless
+options:
+  bundleIdPrefix: com.noiseless
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+targets:
+  Noiseless:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Noiseless
+      - path: Assets.xcassets
+    info:
+      path: Noiseless/Info.plist
+      properties:
+        CFBundleDisplayName: Noiseless
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes:
+          - audio
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
+        NSCameraUsageDescription: Webサイトがカメラを使うときに確認します
+        NSMicrophoneUsageDescription: Webサイトがマイクを使うときに確認します
+        NSLocationWhenInUseUsageDescription: Webサイトが位置情報を使うときに確認します
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiresFullScreen: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.noiseless.browser
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        ENABLE_PREVIEWS: "NO"
+schemes:
+  Noiseless:
+    build:
+      targets:
+        Noiseless: all
+    run:
+      config: Debug
+    archive:
+      config: Release
