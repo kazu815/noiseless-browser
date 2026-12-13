@@ -59,17 +59,22 @@ struct MainBrowserView: View {
                     HStack {
                         Spacer()
                         Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             showClassroom = true
                         } label: {
                             Image(systemName: "pencil.and.outline")
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.system(size: 22, weight: .semibold))
                                 .foregroundColor(theme.text)
-                                .frame(width: 46, height: 46)
-                                .background(theme.surface.opacity(0.92))
+                                // Large 60pt target: the old 46pt button
+                                // felt unresponsive / easy to miss.
+                                .frame(width: 60, height: 60)
+                                .background(theme.surface.opacity(0.95))
                                 .clipShape(Circle())
                                 .overlay(Circle().stroke(theme.surfaceAlt, lineWidth: 1))
-                                .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+                                .shadow(color: .black.opacity(0.3), radius: 8, y: 2)
+                                .contentShape(Circle())
                         }
+                        .buttonStyle(ClassroomButtonStyle())
                         .accessibilityLabel("ClassRoom画面を開く")
                         .padding(.trailing, 14)
                         .padding(.bottom, 84)
@@ -340,6 +345,17 @@ struct MainBrowserView: View {
     }
 }
 
+/// Press feedback for the floating ClassRoom button so a tap is
+/// visibly registered (scale + dim while pressed).
+struct ClassroomButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .opacity(configuration.isPressed ? 0.65 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 // MARK: - Tab chip
 
 struct TabChipView: View {
@@ -489,6 +505,8 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         dividerLabel.text = "分割中"
         dividerLabel.font = .systemFont(ofSize: 11)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(dividerPanned(_:)))
+        pan.delegate = self
+        pan.cancelsTouchesInView = false
         divider.addGestureRecognizer(pan)
         view.addSubview(divider)
     }
@@ -688,6 +706,17 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        // The divider drag must not steal taps meant for its buttons:
+        // that made 「分割解除」 need a second press to register.
+        if gestureRecognizer is UIPanGestureRecognizer,
+           touch.view === swapButton || touch.view === closeButton {
+            return false
+        }
+        return true
     }
 }
 

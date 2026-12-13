@@ -20,6 +20,9 @@ struct MenuSheet: View {
                             set: { pane.desktopSite = $0; pane.applyDesktopSite() }
                         ))
                     }
+                    Section("動画の再生速度") {
+                        PlaybackRateControls(pane: pane)
+                    }
                     Section("このページ") {
                         Button {
                             pane.startPictureInPicture()
@@ -169,6 +172,39 @@ struct ZoomControls: View {
         pane.zoom = min(max(value, 0.5), 2.0)
         pane.applyZoom()
         store.rememberZoom(pane.zoom, for: pane.host)
+    }
+}
+
+
+/// Playback speed up to 5x (YouTube's own menu stops at 2x).
+struct PlaybackRateControls: View {
+    @ObservedObject var pane: WebPane
+    private let rates: [Double] = [1, 1.25, 1.5, 2, 3, 4, 5]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(rates, id: \.self) { rate in
+                Button {
+                    pane.setPlaybackRate(rate)
+                } label: {
+                    Text(rateLabel(rate))
+                        .font(.system(size: 13, weight: .semibold))
+                        .monospacedDigit()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(pane.playbackRate == rate
+                                    ? Color.accentColor.opacity(0.25)
+                                    : Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func rateLabel(_ rate: Double) -> String {
+        rate == rate.rounded() ? "\(Int(rate))x" : "\(rate)x"
     }
 }
 

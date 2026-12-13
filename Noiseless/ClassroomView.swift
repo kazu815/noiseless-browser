@@ -16,6 +16,7 @@ struct ClassroomView: View {
     @State private var pickedItem: PhotosPickerItem?
     @State private var showPicker = false
     @State private var pastedImage: UIImage?
+    @State private var canvasController = ClassroomCanvasController()
     @FocusState private var focusedField: Field?
 
     private enum Field { case title, name }
@@ -37,6 +38,7 @@ struct ClassroomView: View {
                 // (x 0-1137, y 90-799 in reference space).
                 ClassroomCanvasRepresentable(
                     image: pastedImage,
+                    controller: canvasController,
                     onLongPress: { showPicker = true }
                 )
                 .frame(width: 1137 * sx, height: 709 * sy)
@@ -47,6 +49,7 @@ struct ClassroomView: View {
                 if let frame = ClassroomAsset.image {
                     Image(uiImage: frame)
                         .resizable()
+                        .interpolation(.high)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .allowsHitTesting(false)
                 }
@@ -82,6 +85,25 @@ struct ClassroomView: View {
                 .buttonStyle(.plain)
                 .offset(x: 0, y: 28 * sy)
                 .accessibilityLabel("閉じる")
+
+                // Invisible tap targets over the artwork's 「取り消し」/
+                // 「やり直し」 (reference x ~925-980 / 980-1035, y 28-90).
+                Button(action: { canvasController.undo() }) {
+                    Color.clear
+                        .frame(width: 55 * sx, height: 62 * sy)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 925 * sx, y: 28 * sy)
+                .accessibilityLabel("取り消し")
+                Button(action: { canvasController.redo() }) {
+                    Color.clear
+                        .frame(width: 55 * sx, height: 62 * sy)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 980 * sx, y: 28 * sy)
+                .accessibilityLabel("やり直し")
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -135,24 +157,44 @@ struct ClassroomView: View {
 
 // MARK: - Canvas (pasted image transform + freehand drawing)
 
+/// Lets the SwiftUI frame buttons (取り消し / やり直し) reach the canvas.
+final class ClassroomCanvasController {
+    weak var view: ClassroomCanvasView?
+    func undo() { view?.undoStroke() }
+    func redo() { view?.redoStroke() }
+}
+
 struct ClassroomCanvasRepresentable: UIViewRepresentable {
     var image: UIImage?
+    var controller: ClassroomCanvasController
     var onLongPress: () -> Void
 
     func makeUIView(context: Context) -> ClassroomCanvasView {
         let view = ClassroomCanvasView()
         view.onLongPress = onLongPress
+        controller.view = view
         return view
     }
 
     func updateUIView(_ view: ClassroomCanvasView, context: Context) {
         view.onLongPress = onLongPress
+        controller.view = view
         view.setImage(image)
     }
 }
 
-/// One-finger drag draws a thin smooth black line (like the original
-/// 「書く」 pen). Two fingers pinch-zoom and move the pasted image under
+/// One stroke in *content* coordinates (the un-zoomed canvas space), so
+/// it zooms/moves together with the pasted image instead of staying
+/// behind on screen. `width` is also in content units: a line drawn at
+/// 2pt on screen while zoomed keeps that proportion when zoom changes.
+struct ClassroomStroke {
+    var points: [CGPoint]
+    var width: CGFloat
+}
+
+/// One-finger touch draws a thin smooth black line (like the original
+/// 「書く」 pen); a simple tap leaves a dot. Two fingers pinch-zoom
+/// (anchored at the fingers) and move the pasted image + drawing under
 /// the frame. Long press asks for a new image.
 final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
     var onLongPress: (() -> Void)?
@@ -162,8 +204,10 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
     private var imageScale: CGFloat = 1
     private var imageOffset: CGPoint = .zero
 
-    private var strokes: [[CGPoint]] = []
-    private var currentStroke: [CGPoint] = []
+    private var strokes: [ClassroomStroke] = []
+    private var undoneStrokes: [ClassroomStroke] = []
+    private var currentStroke: ClassroomStroke?
+    private var drawingTouch: UITouch?
     // Strokes render in an overlay above the pasted image (drawRect of
     // this view would be underneath the image subview).
     private let strokeView = StrokeOverlayView()
@@ -180,25 +224,22 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         strokeView.isUserInteractionEnabled = false
         addSubview(strokeView)
 
-        let draw = UIPanGestureRecognizer(target: self, action: #selector(handleDraw(_:)))
-        draw.minimumNumberOfTouches = 1
-        draw.maximumNumberOfTouches = 1
-        draw.delegate = self
-        addGestureRecognizer(draw)
-
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.delegate = self
+        pinch.cancelsTouchesInView = false
         addGestureRecognizer(pinch)
 
         let move = UIPanGestureRecognizer(target: self, action: #selector(handleMove(_:)))
         move.minimumNumberOfTouches = 2
         move.maximumNumberOfTouches = 2
         move.delegate = self
+        move.cancelsTouchesInView = false
         addGestureRecognizer(move)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = 0.55
         longPress.delegate = self
+        longPress.cancelsTouchesInView = false
         addGestureRecognizer(longPress)
     }
 
@@ -211,6 +252,7 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         imageScale = 1
         imageOffset = .zero
         setNeedsLayout()
+        refreshStrokes()
     }
 
     override func layoutSubviews() {
@@ -219,8 +261,24 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         layoutImage()
     }
 
+    // MARK: Coordinate conversion (screen <-> content)
+
+    private var center: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
+
+    private func contentPoint(fromScreen point: CGPoint) -> CGPoint {
+        let c = center
+        return CGPoint(
+            x: c.x + (point.x - c.x - imageOffset.x) / imageScale,
+            y: c.y + (point.y - c.y - imageOffset.y) / imageScale
+        )
+    }
+
     private func refreshStrokes() {
-        strokeView.strokes = strokes + [currentStroke]
+        var all = strokes
+        if let currentStroke = currentStroke { all.append(currentStroke) }
+        strokeView.strokes = all
+        strokeView.scale = imageScale
+        strokeView.offset = imageOffset
         strokeView.setNeedsDisplay()
     }
 
@@ -229,8 +287,6 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
             imageView.frame = .zero
             return
         }
-        // Base frame fills the canvas; scale/offset apply on top so the
-        // image can be zoomed and moved freely under the frame.
         let base = bounds
         let w = base.width * imageScale
         let h = base.height * imageScale
@@ -241,32 +297,100 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         )
     }
 
-    // MARK: Gestures
+    private func applyTransform() {
+        layoutImage()
+        refreshStrokes()
+    }
 
-    @objc private func handleDraw(_ gesture: UIPanGestureRecognizer) {
-        let point = gesture.location(in: self)
-        switch gesture.state {
-        case .began:
-            currentStroke = [point]
-        case .changed:
-            currentStroke.append(point)
+    // MARK: Undo / redo
+
+    func undoStroke() {
+        guard let last = strokes.popLast() else { return }
+        undoneStrokes.append(last)
+        refreshStrokes()
+    }
+
+    func redoStroke() {
+        guard let stroke = undoneStrokes.popLast() else { return }
+        strokes.append(stroke)
+        refreshStrokes()
+    }
+
+    // MARK: Drawing touches (tap = dot, drag = line)
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        // A second finger means pinch/move: abandon the in-progress
+        // stroke so zooming does not leave a stray line behind.
+        if (event?.allTouches?.count ?? touches.count) > 1 {
+            currentStroke = nil
+            drawingTouch = nil
             refreshStrokes()
-        case .ended, .cancelled, .failed:
-            if currentStroke.count > 1 {
-                strokes.append(currentStroke)
-            }
-            currentStroke = []
+            return
+        }
+        guard drawingTouch == nil, let touch = touches.first else { return }
+        drawingTouch = touch
+        currentStroke = ClassroomStroke(
+            points: [contentPoint(fromScreen: touch.location(in: self))],
+            width: 2 / imageScale
+        )
+        refreshStrokes()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        guard let touch = drawingTouch, touches.contains(touch),
+              var stroke = currentStroke else { return }
+        // Coalesced touches keep fast strokes smooth.
+        let samples = event?.coalescedTouches(for: touch) ?? [touch]
+        for sample in samples {
+            stroke.points.append(contentPoint(fromScreen: sample.location(in: self)))
+        }
+        currentStroke = stroke
+        refreshStrokes()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        guard let touch = drawingTouch, touches.contains(touch) else { return }
+        if let stroke = currentStroke, !stroke.points.isEmpty {
+            // Even a single point is kept: a tap draws a dot.
+            strokes.append(stroke)
+            undoneStrokes.removeAll()
+        }
+        currentStroke = nil
+        drawingTouch = nil
+        refreshStrokes()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        if let touch = drawingTouch, touches.contains(touch) {
+            currentStroke = nil
+            drawingTouch = nil
             refreshStrokes()
-        default:
-            break
         }
     }
 
+    // MARK: Pinch / move / long press
+
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         guard gesture.state == .changed else { return }
-        imageScale = min(max(imageScale * gesture.scale, 0.2), 8)
+        let anchor = gesture.location(in: self)
+        let c = center
+        let oldScale = imageScale
+        let newScale = min(max(oldScale * gesture.scale, 0.2), 8)
         gesture.scale = 1
-        layoutImage()
+        guard newScale != oldScale else { return }
+        // Keep the content point under the fingers fixed on screen,
+        // instead of zooming toward the image center.
+        let ratio = newScale / oldScale
+        imageOffset = CGPoint(
+            x: (anchor.x - c.x) - (anchor.x - c.x - imageOffset.x) * ratio,
+            y: (anchor.y - c.y) - (anchor.y - c.y - imageOffset.y) * ratio
+        )
+        imageScale = newScale
+        applyTransform()
     }
 
     @objc private func handleMove(_ gesture: UIPanGestureRecognizer) {
@@ -275,13 +399,14 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         gesture.setTranslation(.zero, in: self)
         imageOffset.x += delta.x
         imageOffset.y += delta.y
-        layoutImage()
+        applyTransform()
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
         if gesture.state == .began {
             // A long press is for picking an image, not for drawing.
-            currentStroke = []
+            currentStroke = nil
+            drawingTouch = nil
             refreshStrokes()
             onLongPress?()
         }
@@ -289,7 +414,7 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        // Pinch + two-finger move together; drawing stays exclusive.
+        // Pinch + two-finger move together.
         let pair = [gestureRecognizer, other]
         let hasPinch = pair.contains(where: { $0 is UIPinchGestureRecognizer })
         let hasTwoFingerPan = pair.contains(where: {
@@ -297,28 +422,46 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         })
         return hasPinch && hasTwoFingerPan
     }
-
 }
 
-/// Transparent overlay that renders the freehand strokes: thin (2pt),
-/// smooth (quadratic through midpoints), black — like the original pen.
+/// Transparent overlay that renders the freehand strokes in content
+/// coordinates, transformed by the same scale/offset as the pasted
+/// image: thin, smooth (quadratic through midpoints), black.
 final class StrokeOverlayView: UIView {
-    var strokes: [[CGPoint]] = []
+    var strokes: [ClassroomStroke] = []
+    var scale: CGFloat = 1
+    var offset: CGPoint = .zero
 
     override func draw(_ rect: CGRect) {
+        let c = CGPoint(x: bounds.midX, y: bounds.midY)
+        func screen(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: c.x + (p.x - c.x) * scale + offset.x,
+                    y: c.y + (p.y - c.y) * scale + offset.y)
+        }
         UIColor.black.setStroke()
-        for stroke in strokes where stroke.count > 1 {
+        UIColor.black.setFill()
+        for stroke in strokes where !stroke.points.isEmpty {
+            let width = max(stroke.width * scale, 0.5)
+            if stroke.points.count == 1 {
+                // Tap dot.
+                let p = screen(stroke.points[0])
+                let r = width / 2
+                UIBezierPath(ovalIn: CGRect(x: p.x - r, y: p.y - r,
+                                            width: width, height: width)).fill()
+                continue
+            }
+            let pts = stroke.points.map(screen)
             let path = UIBezierPath()
-            path.lineWidth = 2
+            path.lineWidth = width
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            path.move(to: stroke[0])
-            for i in 1..<stroke.count {
-                let mid = CGPoint(x: (stroke[i - 1].x + stroke[i].x) / 2,
-                                  y: (stroke[i - 1].y + stroke[i].y) / 2)
-                path.addQuadCurve(to: mid, controlPoint: stroke[i - 1])
+            path.move(to: pts[0])
+            for i in 1..<pts.count {
+                let mid = CGPoint(x: (pts[i - 1].x + pts[i].x) / 2,
+                                  y: (pts[i - 1].y + pts[i].y) / 2)
+                path.addQuadCurve(to: mid, controlPoint: pts[i - 1])
             }
-            path.addLine(to: stroke[stroke.count - 1])
+            path.addLine(to: pts[pts.count - 1])
             path.stroke()
         }
     }

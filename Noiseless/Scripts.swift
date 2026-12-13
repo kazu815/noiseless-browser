@@ -131,8 +131,13 @@ enum Scripts {
             }
             if (wasMuted !== null) {
               video.muted = wasMuted;
-              if (video.playbackRate > 2) video.playbackRate = 1;
               wasMuted = null;
+            }
+            // Keep the user's chosen speed (up to 5x) after ads and
+            // across video changes; do not stomp it back to 1x.
+            var desired = parseFloat((document.documentElement.dataset || {}).noiselessRate || '1');
+            if (isFinite(desired) && desired > 0 && Math.abs(video.playbackRate - desired) > 0.01) {
+              try { video.playbackRate = desired; } catch(e) {}
             }
             counted = false;
           }
@@ -155,13 +160,34 @@ enum Scripts {
     })();
     """
 
-    /// Reports whether any media element is currently playing with sound,
-    /// so the tab bar can show a note indicator.
+    /// Reports whether any media element is currently playing, and
+    /// keeps split-screen panes playing simultaneously: when a second
+    /// WKWebView starts audio, iOS/WebKit pauses the first pane's
+    /// video even though both are visible. If a video that was playing
+    /// gets paused without a user tap on it, resume it. A tap/click on
+    /// the player marks the pause as intentional and is respected.
     static let mediaWatcher = """
     (function() {
       if (window.__noiselessMedia) return;
       window.__noiselessMedia = true;
       var last = null;
+      var lastUserTap = 0;
+      document.addEventListener('touchstart', function(e) {
+        try {
+          if (e.target && e.target.closest &&
+              e.target.closest('video, .html5-video-player, .ytp-chrome-bottom')) {
+            lastUserTap = Date.now();
+          }
+        } catch(err) {}
+      }, true);
+      document.addEventListener('click', function(e) {
+        try {
+          if (e.target && e.target.closest &&
+              e.target.closest('video, .html5-video-player, .ytp-play-button')) {
+            lastUserTap = Date.now();
+          }
+        } catch(err) {}
+      }, true);
       function update() {
         try {
           var playing = false;
@@ -174,9 +200,57 @@ enum Scripts {
           }
         } catch(e) {}
       }
+      function watchMedia(m) {
+        if (!m || m.__noiselessWatched) return;
+        m.__noiselessWatched = true;
+        m.__noiselessWantPlay = false;
+        m.__noiselessResumeTries = 0;
+        m.addEventListener('play', function() {
+          m.__noiselessWantPlay = true;
+          m.__noiselessResumeTries = 0;
+          update();
+        });
+        m.addEventListener('ended', function() {
+          m.__noiselessWantPlay = false;
+          update();
+        });
+        m.addEventListener('pause', function() {
+          update();
+          // Intentional pause (user tapped the player just now) or
+          // finished/hidden: leave it alone.
+          if (!m.__noiselessWantPlay || m.ended || document.hidden) return;
+          if (Date.now() - lastUserTap < 900) {
+            m.__noiselessWantPlay = false;
+            return;
+          }
+          // Paused by the system because another pane/app started
+          // audio: resume so both panes keep playing together.
+          if (m.__noiselessResumeTries >= 12) return;
+          m.__noiselessResumeTries++;
+          setTimeout(function() {
+            if (m.paused && m.__noiselessWantPlay && !document.hidden &&
+                Date.now() - lastUserTap >= 900) {
+              var pr = m.play();
+              if (pr && pr.catch) pr.catch(function(){});
+            }
+          }, 350);
+        });
+      }
+      function scan() {
+        document.querySelectorAll('video, audio').forEach(watchMedia);
+        update();
+      }
       ['play','playing','pause','ended','emptied'].forEach(function(ev) {
-        document.addEventListener(ev, update, true);
+        document.addEventListener(ev, function(e) {
+          if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            watchMedia(e.target);
+          }
+          update();
+        }, true);
       });
+      new MutationObserver(function() { scan(); })
+        .observe(document.documentElement, {childList: true, subtree: true});
+      scan();
     })();
     """
 
@@ -377,25 +451,51 @@ enum Scripts {
         var v = (el && el.tagName === 'VIDEO') ? el
           : (el && el.querySelector ? el.querySelector('video') : null)
           || document.querySelector('video');
-        if (v && origVideoEnter) { origVideoEnter.call(v); return true; }
+        if (v && origVideoEnter) {
+          try { origVideoEnter.call(v); return true; } catch(e) {}
+        }
         return false;
       }
+      // Players check fullscreenEnabled before even trying; WKWebView
+      // on iPhone reports false, which made YouTube show
+      // 「全画面表示は利用できません」 without calling anything.
+      try {
+        Object.defineProperty(document, 'fullscreenEnabled',
+          { configurable: true, get: function() { return true; } });
+        Object.defineProperty(document, 'webkitFullscreenEnabled',
+          { configurable: true, get: function() { return true; } });
+      } catch(e) {}
       Element.prototype.requestFullscreen = function() {
         if (window.__noiselessSplit) { enter(this); return Promise.resolve(); }
+        var el = this;
+        // A video is present: native video fullscreen is the reliable
+        // path on iPhone. Element fullscreen often returns a rejected
+        // promise (not a throw), which players surface as
+        // "fullscreen unavailable".
+        var hasVideo = el.tagName === 'VIDEO' ||
+          (el.querySelector && el.querySelector('video'));
+        if (hasVideo && nativeVideoFullscreen(el)) return Promise.resolve();
         if (origReq) {
-          try { return origReq.apply(this, arguments); }
-          catch(e) { nativeVideoFullscreen(this); return Promise.resolve(); }
+          try {
+            var result = origReq.apply(el, arguments);
+            if (result && result.catch) {
+              return result.catch(function() { nativeVideoFullscreen(el); });
+            }
+            return result || Promise.resolve();
+          } catch(e) { nativeVideoFullscreen(el); return Promise.resolve(); }
         }
-        nativeVideoFullscreen(this);
+        nativeVideoFullscreen(el);
         return Promise.resolve();
       };
-      if (origWebkitReq) {
-        Element.prototype.webkitRequestFullscreen = function() {
-          if (window.__noiselessSplit) { enter(this); return; }
-          try { return origWebkitReq.apply(this, arguments); }
-          catch(e) { nativeVideoFullscreen(this); }
-        };
-      }
+      var webkitReq = function() {
+        if (window.__noiselessSplit) { enter(this); return; }
+        if (nativeVideoFullscreen(this)) return;
+        if (origWebkitReq) {
+          try { return origWebkitReq.apply(this, arguments); } catch(e) {}
+        }
+      };
+      Element.prototype.webkitRequestFullscreen = webkitReq;
+      Element.prototype.webkitRequestFullScreen = webkitReq;
       if (origVideoEnter) {
         HTMLVideoElement.prototype.webkitEnterFullscreen = function() {
           if (window.__noiselessSplit) {
@@ -415,6 +515,125 @@ enum Scripts {
           return origWebkitExit.apply(document, arguments);
         };
       }
+    })();
+    """
+
+    /// Page-world window.open blocker: pop-under ad networks open
+    /// windows from timers / click handlers. Returning a harmless
+    /// stub keeps page scripts from crashing while nothing opens.
+    /// Genuine target=_blank links are handled natively instead.
+    static let windowOpenGuard = """
+    (function() {
+      if (window.__noiselessWinOpen) return;
+      window.__noiselessWinOpen = true;
+      var stub = {
+        closed: true, focus: function(){}, blur: function(){},
+        close: function(){}, postMessage: function(){},
+        document: { write: function(){}, writeln: function(){}, close: function(){} },
+        location: { href: 'about:blank' }
+      };
+      try {
+        window.open = function() { return stub; };
+      } catch(e) {}
+    })();
+    """
+
+    /// Fake-dialog / pop-up ad removal for ad-heavy sites: age-check
+    /// and fake-CAPTCHA overlays, full-screen cross-domain iframes and
+    /// high-z fixed dialogs that link off-site. Real CAPTCHA providers
+    /// (reCAPTCHA / hCaptcha / Turnstile) are never touched.
+    static let popupGuard = """
+    (function() {
+      if (window.__noiselessPopup) return;
+      window.__noiselessPopup = true;
+      if (/(^|\\.)youtube\\.com$/.test(location.hostname)) return;
+      function report(n) {
+        try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:n, kind:'popup'}); } catch(e) {}
+      }
+      var FAKE = /18歳|年齢確認|あと一歩|人間であることを確認|CAPTCHAにアクセス|許可をクリック|ウイルスに感染|当選しました|賞金|verify you are (a )?human|age verification|you (have )?won/i;
+      var REAL_CAPTCHA = /google\\.com\\/recaptcha|recaptcha\\.net|hcaptcha\\.com|challenges\\.cloudflare\\.com|turnstile/i;
+      function hasRealCaptcha(el) {
+        try {
+          var frames = el.querySelectorAll('iframe[src]');
+          for (var i = 0; i < frames.length; i++) {
+            if (REAL_CAPTCHA.test(frames[i].src || '')) return true;
+          }
+          return !!el.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]');
+        } catch(e) { return false; }
+      }
+      function crossLink(el) {
+        try {
+          var links = el.querySelectorAll('a[href]');
+          for (var i = 0; i < links.length; i++) {
+            var h = new URL(links[i].href, location.href).hostname;
+            if (h && h !== location.hostname) return true;
+          }
+        } catch(e) {}
+        return false;
+      }
+      function fixedAncestor(el) {
+        var node = el;
+        for (var d = 0; d < 6 && node && node !== document.body; d++) {
+          var s = getComputedStyle(node);
+          if (s.position === 'fixed' || s.position === 'absolute') return node;
+          node = node.parentElement;
+        }
+        return el;
+      }
+      function sweep() {
+        var vw = window.innerWidth, vh = window.innerHeight;
+        if (!vw || !vh) return;
+        var count = 0;
+        var candidates = document.querySelectorAll(
+          'body > div, body > iframe, body > ins, body > section, body > aside,' +
+          'div[style*="z-index"], iframe[style*="z-index"]');
+        candidates.forEach(function(el) {
+          try {
+            if (!el.isConnected || hasRealCaptcha(el)) return;
+            var r = el.getBoundingClientRect();
+            if (r.width < 120 || r.height < 80) return;
+            var s = getComputedStyle(el);
+            if (s.position !== 'fixed' && s.position !== 'absolute') return;
+            var z = parseInt(s.zIndex, 10);
+            var covers = r.width >= vw * 0.6 && r.height >= vh * 0.5;
+            var dialogSize = r.width >= vw * 0.45 && r.height >= vh * 0.22;
+            if (!covers && !(dialogSize && !isNaN(z) && z >= 100)) return;
+            var tag = el.tagName.toLowerCase();
+            var text = (el.textContent || '').slice(0, 600);
+            var fakeDialog = FAKE.test(text);
+            var frameCross = false;
+            if (tag === 'iframe' && el.src) {
+              try {
+                var fh = new URL(el.src, location.href).hostname;
+                frameCross = !!fh && fh !== location.hostname && !REAL_CAPTCHA.test(el.src);
+              } catch(e) {}
+            }
+            var cls = ((el.className && el.className.toString) ? el.className.toString() : '') +
+                      ' ' + (el.id || '');
+            var adLike = /ad|popup|popunder|overlay|interstitial|modal-ad/i.test(cls);
+            if (fakeDialog || (covers && frameCross) ||
+                (covers && adLike) || (dialogSize && fakeDialog) ||
+                (covers && crossLink(el) && adLike)) {
+              var target = fixedAncestor(el);
+              if (target && target !== document.body) {
+                target.remove();
+                count++;
+              }
+            }
+          } catch(e) {}
+        });
+        if (count > 0) report(count);
+      }
+      var scheduled = false;
+      function schedule() {
+        if (scheduled) return;
+        scheduled = true;
+        setTimeout(function() { scheduled = false; sweep(); }, 350);
+      }
+      new MutationObserver(schedule).observe(document.documentElement,
+        {childList: true, subtree: true});
+      setInterval(function(){ if (!document.hidden) sweep(); }, 2500);
+      sweep();
     })();
     """
 

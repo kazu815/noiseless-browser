@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import WebKit
 
 struct Bookmark: Identifiable, Codable, Hashable {
@@ -59,6 +60,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     @Published var textScale: Int = 100
     @Published var desktopSite = false
     @Published var isTranslated = false
+    @Published var playbackRate: Double = 1.0
     @Published var errorMessage: String?
 
     var onBlocked: ((Int) -> Void)?
@@ -77,6 +79,9 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
+        // Real element fullscreen (YouTube's button): without this,
+        // WKWebView reports fullscreen as unavailable on iPhone.
+        config.preferences.isElementFullscreenEnabled = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         if isPrivate {
@@ -85,7 +90,8 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         let controller = config.userContentController
         controller.add(messageHandler, contentWorld: .defaultClient, name: "noiseless")
         for source in [Scripts.overlayGuard, Scripts.youtubeGuard,
-                       Scripts.mediaWatcher, Scripts.prCardGuard] {
+                       Scripts.mediaWatcher, Scripts.prCardGuard,
+                       Scripts.popupGuard] {
             controller.addUserScript(WKUserScript(
                 source: source,
                 injectionTime: .atDocumentEnd,
@@ -101,6 +107,14 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
             forMainFrameOnly: true,
             in: .page
         ))
+        // Page-world window.open blocker (pop-under ads). No native
+        // bridge is exposed in the page world.
+        controller.addUserScript(WKUserScript(
+            source: Scripts.windowOpenGuard,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        ))
         if let list = AdBlockManager.shared.compiledList {
             controller.add(list)
         }
@@ -110,6 +124,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        updateUserAgent()
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.keyboardDismissMode = .interactive
 
@@ -210,11 +225,48 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         )
     }
 
+    /// Current-Safari user agent. Leaving customUserAgent nil makes
+    /// WKWebView send a UA without the Safari token, which Google and
+    /// many sites treat as an ancient browser (old Google layout,
+    /// missing images, vertical-text fallbacks).
     private func updateUserAgent() {
-        // Desktop UA only when the user explicitly asked for it.
-        webView.customUserAgent = desktopSite
-            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-            : nil
+        if desktopSite {
+            webView.customUserAgent =
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+            return
+        }
+        let os = UIDevice.current.systemVersion
+        let osUnderscored = os.replacingOccurrences(of: ".", with: "_")
+        let major = os.split(separator: ".").first.map(String.init) ?? "26"
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            webView.customUserAgent =
+                "Mozilla/5.0 (iPad; CPU OS \(osUnderscored) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).0 Mobile/15E148 Safari/604.1"
+        } else {
+            webView.customUserAgent =
+                "Mozilla/5.0 (iPhone; CPU iPhone OS \(osUnderscored) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).0 Mobile/15E148 Safari/604.1"
+        }
+    }
+
+    /// Playback speed up to 5x. Stored on the document element so the
+    /// injected guards (isolated world) and this call (page world)
+    /// agree, and re-applied after navigation / video changes.
+    func setPlaybackRate(_ rate: Double) {
+        playbackRate = min(max(rate, 0.25), 5.0)
+        applyPlaybackRate()
+    }
+
+    func applyPlaybackRate() {
+        let js = """
+        (function() {
+          var rate = \(playbackRate);
+          try { document.documentElement.dataset.noiselessRate = String(rate); } catch(e) {}
+          document.querySelectorAll('video, audio').forEach(function(m) {
+            try { m.playbackRate = rate; } catch(e) {}
+          });
+          return rate;
+        })()
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
     }
 
     func applyZoom() {
@@ -385,6 +437,7 @@ extension WebPane: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         applyZoom()
+        if playbackRate != 1.0 { applyPlaybackRate() }
         pushSplitFlagToPage()
         if textScale != 100 { applyTextScale() }
         if !isPrivate, let url = webView.url,
@@ -480,7 +533,7 @@ extension WebPane: WKUIDelegate {
 /// A tab: one pane, or a split pair treated as a single tab.
 final class BrowserTab: ObservableObject, Identifiable {
     let id = UUID()
-    var primary: WebPane
+    @Published var primary: WebPane
     @Published var secondary: WebPane?
     @Published var splitRatio: Double = 0.45
 
@@ -629,6 +682,7 @@ final class BrowserStore: ObservableObject {
             pane.setSplitLayout(true)
             focusedPaneID = pane.id
         }
+        tab.objectWillChange.send()
         objectWillChange.send()
     }
 
@@ -638,6 +692,7 @@ final class BrowserStore: ObservableObject {
         // WKWebViews, so nothing reloads and playback continues.
         tab.secondary = tab.primary
         tab.primary = secondary
+        tab.objectWillChange.send()
         objectWillChange.send()
     }
 
@@ -648,6 +703,7 @@ final class BrowserStore: ObservableObject {
         tab.secondary = nil
         pane.setSplitLayout(false)
         focusedPaneID = pane.id
+        tab.objectWillChange.send()
         objectWillChange.send()
     }
 
