@@ -124,7 +124,7 @@ final class AdBlockManager {
         compiling = true
         let json = Self.ruleListJSON()
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "noiseless.blocklist.v3",
+            forIdentifier: "noiseless.blocklist.v4",
             encodedContentRuleList: json
         ) { [weak self] list, error in
             DispatchQueue.main.async {
@@ -176,7 +176,7 @@ final class AdBlockManager {
                     "unless-domain": [
                         "*duckduckgo.com", "*google.com", "*google.co.jp",
                         "*bing.com", "*deepl.com",
-                        "*wikipedia.org",
+                        "*wikipedia.org", "*youtube.com", "*youtu.be",
                     ],
                 ],
                 "action": [

@@ -11,6 +11,7 @@ enum Scripts {
     (function() {
       if (window.__noiselessOverlayGuard) return;
       window.__noiselessOverlayGuard = true;
+      if (/(^|\.)youtube\.com$/.test(location.hostname)) return;
       var removed = 0;
       function report(n) {
         try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:n, kind:'overlay'}); } catch(e) {}
@@ -78,8 +79,26 @@ enum Scripts {
       function report() {
         try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:1, kind:'youtube'}); } catch(e) {}
       }
+      function hideAppPromo() {
+        try {
+          document.querySelectorAll('ytm-app-promo, .app-promo, ytm-mealbar-promo-renderer').forEach(function(el) {
+            el.style.setProperty('display', 'none', 'important');
+          });
+          var candidates = document.querySelectorAll('a, button, [role="button"]');
+          candidates.forEach(function(el) {
+            var t = (el.textContent || '').trim();
+            if (t === 'アプリを開く' || t === 'Open app' || t === 'Open App') {
+              var r = el.getBoundingClientRect();
+              if (r.width > 0 && r.width < 260 && r.height > 0 && r.height < 80) {
+                el.style.setProperty('display', 'none', 'important');
+              }
+            }
+          });
+        } catch(e) {}
+      }
       function check() {
         try {
+          hideAppPromo();
           var player = document.querySelector('.html5-video-player');
           var video = document.querySelector('video');
           if (!player || !video) return;
@@ -169,6 +188,7 @@ enum Scripts {
     (function() {
       if (window.__noiselessPR) return;
       window.__noiselessPR = true;
+      if (/(^|\.)youtube\.com$/.test(location.hostname)) return;
       var LABELS = ['PR', '広告', 'スポンサー', 'Sponsored', 'SPONSORED',
                     'プロモーション', 'タイアップ', 'AD', 'Ads'];
       function report(n) {
@@ -337,20 +357,43 @@ enum Scripts {
         try { document.dispatchEvent(new Event('webkitfullscreenchange')); } catch(e) {}
         if (resume) setTimeout(function() { v.play().catch(function(){}); }, 60);
       }
+      // Do NOT shadow document.fullscreenElement with a getter that
+      // returns null outside split view: players (YouTube) read it to
+      // decide whether the fullscreen button should enter or exit, and
+      // a permanently-null value made the button dead. Only report the
+      // fake element while a fake (split-pane) fullscreen is active.
       try {
+        var nativeDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement');
         Object.defineProperty(document, 'fullscreenElement', {
           configurable: true,
-          get: function() { return fakeEl; }
+          get: function() {
+            if (fakeEl) return fakeEl;
+            if (nativeDesc && nativeDesc.get) return nativeDesc.get.call(document);
+            return null;
+          }
         });
       } catch(e) {}
+      function nativeVideoFullscreen(el) {
+        var v = (el && el.tagName === 'VIDEO') ? el
+          : (el && el.querySelector ? el.querySelector('video') : null)
+          || document.querySelector('video');
+        if (v && origVideoEnter) { origVideoEnter.call(v); return true; }
+        return false;
+      }
       Element.prototype.requestFullscreen = function() {
         if (window.__noiselessSplit) { enter(this); return Promise.resolve(); }
-        return origReq ? origReq.apply(this, arguments) : Promise.resolve();
+        if (origReq) {
+          try { return origReq.apply(this, arguments); }
+          catch(e) { nativeVideoFullscreen(this); return Promise.resolve(); }
+        }
+        nativeVideoFullscreen(this);
+        return Promise.resolve();
       };
       if (origWebkitReq) {
         Element.prototype.webkitRequestFullscreen = function() {
           if (window.__noiselessSplit) { enter(this); return; }
-          return origWebkitReq.apply(this, arguments);
+          try { return origWebkitReq.apply(this, arguments); }
+          catch(e) { nativeVideoFullscreen(this); }
         };
       }
       if (origVideoEnter) {

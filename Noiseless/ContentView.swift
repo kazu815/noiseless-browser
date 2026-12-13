@@ -35,7 +35,10 @@ struct MainBrowserView: View {
     @ObservedObject var pane: WebPane
     @State private var sheet: SheetKind?
     @State private var addressText: String = ""
+    @State private var showClassroom = false
     @FocusState private var addressFocused: Bool
+
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     private var theme: ThemePreset { store.theme }
 
@@ -49,7 +52,41 @@ struct MainBrowserView: View {
                 content
                 toolbar
             }
+            // iPad-only floating button at the screen edge.
+            if isPad && store.classroomButtonEnabled && !showClassroom {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            showClassroom = true
+                        } label: {
+                            Image(systemName: "pencil.and.outline")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(theme.text)
+                                .frame(width: 46, height: 46)
+                                .background(theme.surface.opacity(0.92))
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(theme.surfaceAlt, lineWidth: 1))
+                                .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+                        }
+                        .accessibilityLabel("ClassRoom画面を開く")
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 84)
+                    }
+                }
+            }
+            // ClassRoom overlay: kept in the hierarchy (hidden) so the
+            // pasted image and drawing survive close/reopen, and the
+            // browser underneath is never torn down or reloaded.
+            if isPad {
+                ClassroomView(onClose: { showClassroom = false })
+                    .opacity(showClassroom ? 1 : 0)
+                    .allowsHitTesting(showClassroom)
+                    .ignoresSafeArea()
+            }
         }
+        .statusBarHidden(showClassroom)
         .preferredColorScheme(theme.isDark ? .dark : .light)
         .sheet(item: $sheet) { kind in
             sheetView(kind)

@@ -218,13 +218,14 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     }
 
     func applyZoom() {
+        // Normal and split display use pageZoom 1.0 (times the user's
+        // own zoom): the old split shrink (0.8) distorted responsive
+        // layouts and made elements overlap / fall off the left edge.
         var factor = 1.0
         if desktopSite {
             // Fit wide desktop layouts into the phone width instead of
             // letting the left edge fall off-screen.
             factor = 0.62
-        } else if inSplitLayout && !splitZoomExcluded {
-            factor = 0.8
         }
         webView.pageZoom = CGFloat(zoom * factor)
     }
@@ -234,6 +235,33 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
             Scripts.textSizeAdjust(percent: textScale),
             in: nil, in: .defaultClient, completionHandler: nil
         )
+    }
+
+    /// Start Picture-in-Picture for the page's main video. WebKit allows
+    /// PiP (allowsPictureInPictureMediaPlayback), but YouTube's own UI
+    /// does not expose a button in the mobile web player, so we trigger
+    /// the presentation mode directly.
+    func startPictureInPicture() {
+        let js = """
+        (function() {
+          var v = document.querySelector('video');
+          if (!v) return 'novideo';
+          try {
+            if (v.webkitSetPresentationMode) {
+              v.webkitSetPresentationMode('picture-in-picture');
+              return 'webkit';
+            }
+          } catch(e) {}
+          try {
+            if (document.pictureInPictureEnabled && v.requestPictureInPicture) {
+              v.requestPictureInPicture();
+              return 'standard';
+            }
+          } catch(e) {}
+          return 'unsupported';
+        })()
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
     }
 
     func applyDesktopSite() {
@@ -482,6 +510,7 @@ final class BrowserStore: ObservableObject {
     @AppStorage("themeID") var themeID: String = "mint"
     @AppStorage("searchEngine") var searchEngineRaw: String = SearchEngine.google.rawValue
     @AppStorage("globalShield") var globalShield: Bool = true
+    @AppStorage("classroomButtonEnabled") var classroomButtonEnabled: Bool = true
 
     var theme: ThemePreset { Themes.preset(id: themeID) }
     var searchEngine: SearchEngine {

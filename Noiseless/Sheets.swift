@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 // MARK: - Menu
@@ -20,6 +21,12 @@ struct MenuSheet: View {
                         ))
                     }
                     Section("このページ") {
+                        Button {
+                            pane.startPictureInPicture()
+                            dismiss()
+                        } label: {
+                            Label("ピクチャインピクチャー", systemImage: "pip.enter")
+                        }
                         Button {
                             dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -218,6 +225,15 @@ struct SettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                }
+
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Section("ClassRoom画面（iPad）") {
+                        Toggle("端のボタンを表示", isOn: $store.classroomButtonEnabled)
+                        Text("ブラウザの端に出るボタンから全画面のClassRoom画面を開けます。")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Section("広告ブロック") {
