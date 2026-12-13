@@ -424,7 +424,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
     }
 
     private var store: BrowserStore?
-    private var tab: BrowserTab?
+    private var browserTab: BrowserTab?
     private var focusedPaneID: UUID?
     private var theme: ThemePreset?
     private var hosts: [UUID: Host] = [:]
@@ -458,7 +458,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
 
     func configure(store: BrowserStore, tab: BrowserTab, focusedPaneID: UUID?, theme: ThemePreset) {
         self.store = store
-        self.tab = tab
+        self.browserTab = tab
         self.focusedPaneID = focusedPaneID
         self.theme = theme
         if !dragging {
@@ -546,7 +546,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             host.errorLabel.isHidden = true
         }
         // Focus border in split
-        let inSplit = tab?.secondary != nil
+        let inSplit = browserTab?.secondary != nil
         let focused = focusedPaneID == pane.id
         host.container.layer.borderWidth = (inSplit && focused) ? 1.5 : 0
         if let theme = theme {
@@ -569,7 +569,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard let tab = tab else { return }
+        guard let tab = browserTab else { return }
         let bounds = view.bounds
         if let secondary = tab.secondary,
            let top = hosts[tab.primary.id],
@@ -611,7 +611,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
     }
 
     @objc private func dividerPanned(_ gesture: UIPanGestureRecognizer) {
-        guard let tab = tab, tab.secondary != nil else { return }
+        guard let tab = browserTab, tab.secondary != nil else { return }
         let available = max(view.bounds.height - dividerHeight, 100)
         switch gesture.state {
         case .began:
