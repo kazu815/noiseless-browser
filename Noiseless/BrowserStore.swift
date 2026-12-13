@@ -103,6 +103,8 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     private var autoTapToken = 0
 
     var onBlocked: ((Int) -> Void)?
+    var onMediaPlayingChanged: ((Bool) -> Void)?
+    var lastPlayingAt: Date?
     var onNavigate: ((String, String) -> Void)?   // url, title
     var onExternalURL: ((URL) -> Void)?
     var onDownload: ((String) -> Void)?
@@ -210,6 +212,8 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     /// process and iOS arbitrates a single media session for the
     /// app, pausing one when the other starts. No resume loop is
     /// layered on top: that was the build-18 alternating-stop bug.
+    static let sharedProcessPool = WKProcessPool()
+
     static func ensureMixingAudioSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default,
@@ -222,6 +226,14 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         self.isPrivate = isPrivate
         Self.ensureMixingAudioSession()
         let config = WKWebViewConfiguration()
+        // One shared process pool for every pane. Previously each
+        // pane got its own configuration/pool, so split panes ran
+        // in separate WebContent processes and iOS media-session
+        // arbitration paused one video when the other started.
+        // Sharing the pool is the closest WKWebView gets to
+        // "same process" and also shares cookies/session state
+        // consistently across panes.
+        config.processPool = WebPane.sharedProcessPool
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
@@ -828,6 +840,35 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
     }
 
+    /// Simultaneous-playback assist: move this pane's video to
+    /// Picture-in-Picture and (re)start it there. PiP playback is
+    /// managed by the system outside the inline media session, so
+    /// PiP + the other pane inline is the combination most likely
+    /// to keep both audible. Bounded: one attempt, no resume loop.
+    func startPictureInPictureAndPlay() {
+        let js = """
+        (function() {
+          var v = document.querySelector('video');
+          if (!v) return 'novideo';
+          try {
+            if (v.webkitSetPresentationMode &&
+                v.webkitPresentationMode !== 'picture-in-picture') {
+              v.webkitSetPresentationMode('picture-in-picture');
+            } else if (document.pictureInPictureEnabled &&
+                       v.requestPictureInPicture &&
+                       !document.pictureInPictureElement) {
+              v.requestPictureInPicture();
+            }
+          } catch(e) {}
+          setTimeout(function() {
+            try { var pr = v.play(); if (pr && pr.catch) pr.catch(function(){}); } catch(e) {}
+          }, 400);
+          return 'ok';
+        })()
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+    }
+
     func applyDesktopSite() {
         updateUserAgent()
         applyZoom()
@@ -946,6 +987,8 @@ extension WebPane {
             case "media":
                 let playing = body["playing"] as? Bool ?? false
                 self?.isPlayingAudio = playing
+                if playing { self?.lastPlayingAt = Date() }
+                self?.onMediaPlayingChanged?(playing)
                 if playing {
                     // Re-assert the mixing session at playback start
                     // (never paired with resuming the other pane).
@@ -1437,6 +1480,10 @@ final class BrowserStore: ObservableObject {
         pane.onNavigate = { [weak self] url, title in
             self?.recordHistory(url: url, title: title)
         }
+        pane.onMediaPlayingChanged = { [weak self, weak pane] playing in
+            guard let self, let pane, playing else { return }
+            self.handlePaneStartedPlaying(pane)
+        }
         pane.onExternalURL = { [weak self] url in
             DispatchQueue.main.async { self?.pendingExternalURL = url }
         }
@@ -1455,6 +1502,29 @@ final class BrowserStore: ObservableObject {
             DispatchQueue.main.async {
                 self?.jsConfirm = (message, completion)
             }
+        }
+    }
+
+    private var lastAutoPiPAt: Date?
+
+    /// Split simultaneous playback: when one pane starts playing
+    /// while the other pane was playing moments ago (the system
+    /// pauses it), move the paused pane's video to PiP and restart
+    /// it there once. Cooldown prevents any ping-pong; this is NOT
+    /// an auto-resume loop (build-18's alternating stop).
+    private func handlePaneStartedPlaying(_ pane: WebPane) {
+        guard let tab = activeTab, tab.isSplit,
+              tab.panes.contains(where: { $0.id == pane.id }),
+              let other = tab.panes.first(where: { $0.id != pane.id }),
+              !other.isPlayingAudio,
+              let last = other.lastPlayingAt,
+              Date().timeIntervalSince(last) < 6 else { return }
+        if let lastPiP = lastAutoPiPAt,
+           Date().timeIntervalSince(lastPiP) < 30 { return }
+        lastAutoPiPAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak other] in
+            guard let other, !other.isPlayingAudio else { return }
+            other.startPictureInPictureAndPlay()
         }
     }
 
