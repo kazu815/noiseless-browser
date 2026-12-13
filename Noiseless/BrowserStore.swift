@@ -1091,16 +1091,26 @@ extension WebPane: WKNavigationDelegate {
                let host = url.host?.lowercased(),
                host == "x.com" || host.hasSuffix(".x.com") ||
                host == "twitter.com" || host.hasSuffix(".twitter.com"),
-               url.path.contains("/i/flow/login") || url.path == "/login" {
+               url.path.contains("/i/flow/login") ||
+               url.path.contains("/i/jf/onboarding") ||
+               url.path == "/login" {
+                // /explore itself now bounces logged-out visitors
+                // to /i/jf/onboarding/web?mode=login (server-side;
+                // search/explore require an account, while direct
+                // profile/post links still load). Try /explore
+                // once; if it bounces again, stop instead of
+                // looping and say so plainly.
                 let cooledDown = lastXLoginRedirect.map {
-                    Date().timeIntervalSince($0) > 15
+                    Date().timeIntervalSince($0) > 60
                 } ?? true
+                decisionHandler(.cancel)
                 if cooledDown, let explore = URL(string: "https://x.com/explore") {
                     lastXLoginRedirect = Date()
-                    decisionHandler(.cancel)
                     load(explore)
-                    return
+                } else {
+                    errorMessage = "Xの検索・話題（explore）は未ログインではサーバー側でログイン必須です。プロフィールや投稿の直接リンクは開けます。ログインする場合はアドレスバーに x.com/login と入力してください。"
                 }
+                return
             }
             // Strip tracking parameters on main-frame navigations.
             if navigationAction.targetFrame?.isMainFrame == true,
