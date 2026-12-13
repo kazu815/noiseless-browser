@@ -1491,8 +1491,8 @@ final class BrowserStore: ObservableObject {
             self?.recordHistory(url: url, title: title)
         }
         pane.onMediaPlayingChanged = { [weak self, weak pane] playing in
-            guard let self, let pane, playing else { return }
-            self.handlePaneStartedPlaying(pane)
+            guard let strongSelf = self, let pane = pane, playing else { return }
+            strongSelf.handlePaneStartedPlaying(pane)
         }
         pane.onExternalURL = { [weak self] url in
             DispatchQueue.main.async { self?.pendingExternalURL = url }
@@ -1533,7 +1533,7 @@ final class BrowserStore: ObservableObject {
            Date().timeIntervalSince(lastPiP) < 30 { return }
         lastAutoPiPAt = Date()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak other] in
-            guard let other, !other.isPlayingAudio else { return }
+            guard let other = other, !other.isPlayingAudio else { return }
             other.startPictureInPictureAndPlay()
         }
     }
