@@ -25,7 +25,7 @@ enum Scripts {
       function sweep() {
         var vw = window.innerWidth, vh = window.innerHeight;
         if (!vw || !vh) return;
-        var els = document.querySelectorAll('a, div, iframe, ins');
+        var els = document.querySelectorAll('body > a, body > div, body > iframe, body > ins, a[target="_blank"]');
         var count = 0;
         els.forEach(function(el) {
           try {
@@ -57,10 +57,10 @@ enum Scripts {
       function schedule() {
         if (scheduled) return;
         scheduled = true;
-        setTimeout(function() { scheduled = false; sweep(); }, 350);
+        setTimeout(function() { scheduled = false; sweep(); }, 900);
       }
       new MutationObserver(schedule).observe(document.documentElement, {childList: true, subtree: true});
-      setInterval(sweep, 2500);
+      setInterval(function(){ if (!document.hidden) sweep(); }, 6000);
       sweep();
     })();
     """
@@ -71,19 +71,20 @@ enum Scripts {
     (function() {
       if (window.__noiselessYT) return;
       window.__noiselessYT = true;
+      if (!/youtube\\./.test(location.hostname)) return;
       var wasMuted = null;
       var counted = false;
+      var hiding = false;
       function report() {
         try { window.webkit.messageHandlers.noiseless.postMessage({type:'blocked', count:1, kind:'youtube'}); } catch(e) {}
       }
-      setInterval(function() {
+      function check() {
         try {
-          if (!/youtube\\./.test(location.hostname)) return;
           var player = document.querySelector('.html5-video-player');
           var video = document.querySelector('video');
           if (!player || !video) return;
           var adShowing = player.classList.contains('ad-showing') ||
-            !!document.querySelector('.ytp-ad-player-overlay, .ytp-ad-module .ytp-ad-text');
+            !!document.querySelector('.ytp-ad-player-overlay, .ytp-ad-module .ytp-ad-text, .ytp-ad-skip-button, .ytp-skip-ad-button');
           var skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
           if (skip) { skip.click(); }
           var close = document.querySelector('.ytp-ad-overlay-close-button');
@@ -91,9 +92,24 @@ enum Scripts {
           if (adShowing) {
             if (wasMuted === null) { wasMuted = video.muted; }
             video.muted = true;
+            // Never show the ad picture: black out the video surface
+            // until the ad is gone, and jump to its end when possible.
+            if (!hiding) {
+              hiding = true;
+              video.style.setProperty('opacity', '0', 'important');
+              player.style.setProperty('background', '#000', 'important');
+            }
+            if (isFinite(video.duration) && video.duration > 0 &&
+                video.currentTime < video.duration - 0.2) {
+              try { video.currentTime = video.duration - 0.05; } catch(e) {}
+            }
             if (video.playbackRate < 8) video.playbackRate = 16;
             if (!counted) { counted = true; report(); }
           } else {
+            if (hiding) {
+              hiding = false;
+              video.style.removeProperty('opacity');
+            }
             if (wasMuted !== null) {
               video.muted = wasMuted;
               if (video.playbackRate > 2) video.playbackRate = 1;
@@ -102,7 +118,21 @@ enum Scripts {
             counted = false;
           }
         } catch(e) {}
-      }, 400);
+      }
+      // Class changes on the player signal ad start/end immediately;
+      // a slow interval is only a safety net.
+      var obs = new MutationObserver(check);
+      function watch() {
+        var player = document.querySelector('.html5-video-player');
+        if (player) {
+          obs.observe(player, {attributes: true, attributeFilter: ['class']});
+          check();
+        } else {
+          setTimeout(watch, 500);
+        }
+      }
+      watch();
+      setInterval(function(){ if (!document.hidden) check(); }, 700);
     })();
     """
 
@@ -113,7 +143,7 @@ enum Scripts {
       if (window.__noiselessMedia) return;
       window.__noiselessMedia = true;
       var last = null;
-      setInterval(function() {
+      function update() {
         try {
           var playing = false;
           document.querySelectorAll('video, audio').forEach(function(m) {
@@ -124,7 +154,10 @@ enum Scripts {
             window.webkit.messageHandlers.noiseless.postMessage({type:'media', playing: playing});
           }
         } catch(e) {}
-      }, 1500);
+      }
+      ['play','playing','pause','ended','emptied'].forEach(function(ev) {
+        document.addEventListener(ev, update, true);
+      });
     })();
     """
 
@@ -143,7 +176,9 @@ enum Scripts {
       }
       function isBadge(el) {
         if (!el || el.children.length > 0) return false;
-        var t = (el.textContent || '').trim();
+        var raw = el.textContent || '';
+        if (raw.length > 12) return false;
+        var t = raw.trim();
         if (LABELS.indexOf(t) === -1) return false;
         var r = el.getBoundingClientRect();
         return r.width > 0 && r.width < 90 && r.height > 0 && r.height < 40;
@@ -170,7 +205,7 @@ enum Scripts {
       }
       function sweep() {
         var count = 0;
-        var els = document.querySelectorAll('span, div, p, small, em, i, b, a, li');
+        var els = document.querySelectorAll('span, small, em, i, b, strong, label');
         els.forEach(function(el) {
           try {
             if (!isBadge(el)) return;
@@ -186,7 +221,7 @@ enum Scripts {
         document.querySelectorAll('[class*="sponsored"], [class*="pr-card"], [class*="native-ad"], [data-sponsored], [data-pr]').forEach(function(el) {
           try {
             var r = el.getBoundingClientRect();
-            if (r.height > 0 && r.height <= 520 && el.style.display !== 'none') {
+            if (r.height > 0 && r.height <= 520 && r.width < window.innerWidth * 0.98 && el.style.display !== 'none') {
               el.style.setProperty('display', 'none', 'important');
               count++;
             }
@@ -198,10 +233,10 @@ enum Scripts {
       function schedule() {
         if (scheduled) return;
         scheduled = true;
-        setTimeout(function() { scheduled = false; sweep(); }, 400);
+        setTimeout(function() { scheduled = false; sweep(); }, 900);
       }
       new MutationObserver(schedule).observe(document.documentElement, {childList: true, subtree: true});
-      setInterval(sweep, 3000);
+      setInterval(function(){ if (!document.hidden) sweep(); }, 6000);
       sweep();
     })();
     """
@@ -217,11 +252,54 @@ enum Scripts {
       window.__noiselessFS = true;
       var fakeEl = null;
       var saved = null;
+      var wasPlaying = false;
       var origReq = Element.prototype.requestFullscreen;
       var origWebkitReq = Element.prototype.webkitRequestFullscreen;
       var origExit = document.exitFullscreen;
       var origWebkitExit = document.webkitExitFullscreen;
       var origVideoEnter = HTMLVideoElement.prototype.webkitEnterFullscreen;
+
+      // Inline playback is the root fix: without playsinline, iOS
+      // hijacks the play button into native fullscreen (even in split
+      // view) and pauses the video when that fullscreen exits.
+      function makeInline(root) {
+        try {
+          var vids = (root && root.querySelectorAll) ? root.querySelectorAll('video') : [];
+          vids.forEach(function(v) {
+            v.setAttribute('playsinline', '');
+            v.setAttribute('webkit-playsinline', '');
+            if (!v.__noiselessInline) {
+              v.__noiselessInline = true;
+              v.addEventListener('play', function() { wasPlaying = true; });
+              v.addEventListener('pause', function() {
+                // A pause caused by native fullscreen exit is undone in
+                // the webkitendfullscreen handler below.
+                if (!document.webkitFullscreenElement) wasPlaying = false;
+              });
+              v.addEventListener('webkitendfullscreen', function() {
+                if (wasPlaying && v.paused) {
+                  setTimeout(function() { v.play().catch(function(){}); }, 60);
+                }
+              });
+            }
+          });
+        } catch(e) {}
+      }
+      window.__noiselessApplySplit = function() { makeInline(document); };
+      document.addEventListener('DOMContentLoaded', function() { makeInline(document); });
+      makeInline(document);
+      var inlineObs = new MutationObserver(function(muts) {
+        for (var i = 0; i < muts.length; i++) {
+          if (muts[i].addedNodes.length) { makeInline(document); break; }
+        }
+      });
+      function startInlineObs() {
+        if (document.documentElement) {
+          inlineObs.observe(document.documentElement, {childList: true, subtree: true});
+        } else { setTimeout(startInlineObs, 100); }
+      }
+      startInlineObs();
+
       function enter(el) {
         if (fakeEl === el) return;
         exit();
@@ -246,13 +324,18 @@ enum Scripts {
           v.style.setProperty('height', '100%', 'important');
         }
         try { document.dispatchEvent(new Event('fullscreenchange')); } catch(e) {}
+        try { document.dispatchEvent(new Event('webkitfullscreenchange')); } catch(e) {}
       }
       function exit() {
         if (!fakeEl) return;
+        var v = fakeEl.tagName === 'VIDEO' ? fakeEl : fakeEl.querySelector('video');
+        var resume = v && wasPlaying && v.paused;
         if (saved === null) fakeEl.removeAttribute('style');
         else fakeEl.setAttribute('style', saved);
         fakeEl = null; saved = null;
         try { document.dispatchEvent(new Event('fullscreenchange')); } catch(e) {}
+        try { document.dispatchEvent(new Event('webkitfullscreenchange')); } catch(e) {}
+        if (resume) setTimeout(function() { v.play().catch(function(){}); }, 60);
       }
       try {
         Object.defineProperty(document, 'fullscreenElement', {

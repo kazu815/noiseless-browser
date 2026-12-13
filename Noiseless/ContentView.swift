@@ -1,11 +1,6 @@
 import SwiftUI
 import WebKit
-
-struct WebViewRepresentable: UIViewRepresentable {
-    let pane: WebPane
-    func makeUIView(context: Context) -> WKWebView { pane.webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-}
+import Combine
 
 enum SheetKind: String, Identifiable {
     case menu, settings, history, bookmarks, translate, find
@@ -38,7 +33,6 @@ struct MainBrowserView: View {
     @ObservedObject var pane: WebPane
     @State private var sheet: SheetKind?
     @State private var addressText: String = ""
-    @State private var dragStartRatio: Double?
     @FocusState private var addressFocused: Bool
 
     private var theme: ThemePreset { store.theme }
@@ -216,79 +210,19 @@ struct MainBrowserView: View {
 
     // MARK: Content (single / split)
 
-    @ViewBuilder
+    /// UIKit container: the same WKWebView instances stay in the same
+    /// view hierarchy across split start/stop and divider drags, so
+    /// pages never reload and dragging never triggers a SwiftUI
+    /// re-render of the whole browser (the old jank / disappearing
+    /// divider).
     private var content: some View {
-        if let tab = store.activeTab {
-            if let secondary = tab.secondary {
-                GeometryReader { geo in
-                    let dividerHeight: CGFloat = 30
-                    let available = max(geo.size.height - dividerHeight, 100)
-                    // Always clamp so neither pane can swallow the divider.
-                    let ratio = min(max(tab.splitRatio, 0.18), 0.82)
-                    let topHeight = available * CGFloat(ratio)
-                    VStack(spacing: 0) {
-                        PaneView(pane: tab.primary)
-                            .frame(width: geo.size.width, height: topHeight)
-                        splitDivider(tab: tab, available: available)
-                            .frame(width: geo.size.width, height: dividerHeight)
-                        PaneView(pane: secondary)
-                            .frame(width: geo.size.width, height: available - topHeight)
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                }
-            } else {
-                PaneView(pane: tab.primary)
-            }
-        } else {
-            Spacer()
-        }
-    }
-
-    private func splitDivider(tab: BrowserTab, available: CGFloat) -> some View {
-        HStack(spacing: 14) {
-            Capsule()
-                .fill(theme.muted.opacity(0.6))
-                .frame(width: 44, height: 4)
-            Button {
-                store.swapPanes()
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(theme.text)
-            }
-            Button {
-                if let pane = store.focusedPane {
-                    store.closeSplit(keeping: pane)
-                }
-            } label: {
-                Image(systemName: "rectangle.on.rectangle.slash")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(theme.text)
-            }
-            Spacer()
-            Text("分割中")
-                .font(.system(size: 11))
-                .foregroundColor(theme.muted)
-        }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.surface)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 4)
-                .onChanged { value in
-                    // Anchor to the ratio at drag start. Using the live
-                    // ratio + full translation made the divider run away
-                    // to the edge and become impossible to grab back.
-                    if dragStartRatio == nil {
-                        dragStartRatio = min(max(tab.splitRatio, 0.18), 0.82)
-                    }
-                    let start = dragStartRatio ?? 0.45
-                    let ratio = start + Double(value.translation.height / available)
-                    tab.splitRatio = min(max(ratio, 0.18), 0.82)
-                }
-                .onEnded { _ in dragStartRatio = nil }
+        BrowserContainerRepresentable(
+            store: store,
+            tab: tab,
+            focusedPaneID: store.focusedPaneID,
+            theme: theme
         )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Toolbar
@@ -459,56 +393,267 @@ struct ShieldButton: View {
     }
 }
 
-// MARK: - Pane
+// MARK: - UIKit pane container
 
-struct PaneView: View {
-    @EnvironmentObject var store: BrowserStore
-    @ObservedObject var pane: WebPane
+struct BrowserContainerRepresentable: UIViewControllerRepresentable {
+    let store: BrowserStore
+    let tab: BrowserTab
+    let focusedPaneID: UUID?
+    let theme: ThemePreset
 
-    private var isFocused: Bool { store.focusedPaneID == pane.id }
-    private var inSplit: Bool { store.activeTab?.isSplit ?? false }
+    func makeUIViewController(context: Context) -> BrowserContainerViewController {
+        BrowserContainerViewController()
+    }
 
-    var body: some View {
-        ZStack {
-            // .id(pane.id) is essential: UIViewRepresentable cannot swap
-            // its UIView in updateUIView, so a pane change must recreate it,
-            // otherwise the previous pane's web view remains visible.
-            WebViewRepresentable(pane: pane)
-                .id(pane.id)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if pane.isStartPage {
-                StartPageView(pane: pane)
-            }
-            if let message = pane.errorMessage, !pane.isStartPage {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle")
-                        Text(message)
-                            .font(.system(size: 13))
-                            .lineLimit(2)
-                        Spacer()
-                        Button("閉じる") { pane.errorMessage = nil }
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .padding(12)
-                    .background(store.theme.surface)
-                    .foregroundColor(store.theme.text)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                    .padding(12)
-                }
-            }
+    func updateUIViewController(_ vc: BrowserContainerViewController, context: Context) {
+        vc.configure(store: store, tab: tab, focusedPaneID: focusedPaneID, theme: theme)
+    }
+}
+
+final class BrowserContainerViewController: UIViewController, UIGestureRecognizerDelegate {
+    private final class Host {
+        let pane: WebPane
+        let container = UIView()
+        var startHosting: UIHostingController<AnyView>?
+        let errorLabel = UILabel()
+        var cancellable: AnyCancellable?
+        init(pane: WebPane) { self.pane = pane }
+    }
+
+    private var store: BrowserStore?
+    private var tab: BrowserTab?
+    private var focusedPaneID: UUID?
+    private var theme: ThemePreset?
+    private var hosts: [UUID: Host] = [:]
+    private var ratio: Double = 0.45
+    private var dragging = false
+
+    private let divider = UIView()
+    private let handle = UIView()
+    private let swapButton = UIButton(type: .system)
+    private let closeButton = UIButton(type: .system)
+    private let dividerLabel = UILabel()
+    private let dividerHeight: CGFloat = 30
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        divider.addSubview(handle)
+        divider.addSubview(swapButton)
+        divider.addSubview(closeButton)
+        divider.addSubview(dividerLabel)
+        handle.layer.cornerRadius = 2
+        swapButton.setImage(UIImage(systemName: "arrow.up.arrow.down"), for: .normal)
+        closeButton.setImage(UIImage(systemName: "rectangle.on.rectangle.slash"), for: .normal)
+        swapButton.addTarget(self, action: #selector(swapTapped), for: .touchUpInside)
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+        dividerLabel.text = "分割中"
+        dividerLabel.font = .systemFont(ofSize: 11)
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(dividerPanned(_:)))
+        divider.addGestureRecognizer(pan)
+        view.addSubview(divider)
+    }
+
+    func configure(store: BrowserStore, tab: BrowserTab, focusedPaneID: UUID?, theme: ThemePreset) {
+        self.store = store
+        self.tab = tab
+        self.focusedPaneID = focusedPaneID
+        self.theme = theme
+        if !dragging {
+            ratio = min(max(tab.splitRatio, 0.15), 0.85)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .overlay(
-            Rectangle()
-                .stroke(isFocused && inSplit ? store.theme.accent.opacity(0.7) : Color.clear,
-                        lineWidth: 1.5)
+        // Diff hosts: add new panes, remove closed ones. Existing
+        // WKWebViews are never removed/re-added, so no reload.
+        let wanted = tab.panes
+        let wantedIDs = Set(wanted.map { $0.id })
+        for (id, host) in hosts where !wantedIDs.contains(id) {
+            host.cancellable?.cancel()
+            host.startHosting?.willMove(toParent: nil)
+            host.startHosting?.view.removeFromSuperview()
+            host.startHosting?.removeFromParent()
+            host.container.removeFromSuperview()
+            hosts[id] = nil
+        }
+        for pane in wanted where hosts[pane.id] == nil {
+            hosts[pane.id] = makeHost(pane: pane, store: store)
+        }
+        divider.isHidden = tab.secondary == nil
+        if !divider.isHidden {
+            view.bringSubviewToFront(divider)
+        }
+        applyTheme()
+        for host in hosts.values { refresh(host: host) }
+        view.setNeedsLayout()
+    }
+
+    private func makeHost(pane: WebPane, store: BrowserStore) -> Host {
+        let host = Host(pane: pane)
+        host.container.clipsToBounds = true
+        let webView = pane.webView
+        webView.removeFromSuperview()
+        webView.frame = host.container.bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.container.addSubview(webView)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(paneTapped(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        host.container.addGestureRecognizer(tap)
+        host.container.tag = 0
+        objc_setAssociatedObject(host.container, &Self.paneIDKey,
+                                 pane.id.uuidString, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+
+        host.errorLabel.numberOfLines = 2
+        host.errorLabel.font = .systemFont(ofSize: 13)
+        host.errorLabel.isHidden = true
+        host.container.addSubview(host.errorLabel)
+
+        view.insertSubview(host.container, belowSubview: divider)
+        host.cancellable = pane.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak host] _ in
+                guard let self = self, let host = host else { return }
+                // objectWillChange fires before values change; defer.
+                DispatchQueue.main.async { self.refresh(host: host) }
+            }
+        return host
+    }
+
+    private static var paneIDKey: UInt8 = 0
+
+    private func refresh(host: Host) {
+        let pane = host.pane
+        // Start page overlay
+        if pane.isStartPage {
+            if host.startHosting == nil, let store = store {
+                let hosting = UIHostingController(
+                    rootView: AnyView(StartPageView(pane: pane).environmentObject(store))
+                )
+                addChild(hosting)
+                hosting.view.frame = host.container.bounds
+                hosting.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                host.container.addSubview(hosting.view)
+                hosting.didMove(toParent: self)
+                host.startHosting = hosting
+            }
+            host.startHosting?.view.isHidden = false
+        } else {
+            host.startHosting?.view.isHidden = true
+        }
+        // Error banner
+        if let message = pane.errorMessage, !pane.isStartPage {
+            host.errorLabel.text = "  \(message)  "
+            host.errorLabel.isHidden = false
+            host.container.bringSubviewToFront(host.errorLabel)
+        } else {
+            host.errorLabel.isHidden = true
+        }
+        // Focus border in split
+        let inSplit = tab?.secondary != nil
+        let focused = focusedPaneID == pane.id
+        host.container.layer.borderWidth = (inSplit && focused) ? 1.5 : 0
+        if let theme = theme {
+            host.container.layer.borderColor = UIColor(theme.accent).withAlphaComponent(0.7).cgColor
+            host.errorLabel.backgroundColor = UIColor(theme.surface)
+            host.errorLabel.textColor = UIColor(theme.text)
+        }
+        view.setNeedsLayout()
+    }
+
+    private func applyTheme() {
+        guard let theme = theme else { return }
+        view.backgroundColor = UIColor(theme.background)
+        divider.backgroundColor = UIColor(theme.surface)
+        handle.backgroundColor = UIColor(theme.muted).withAlphaComponent(0.6)
+        swapButton.tintColor = UIColor(theme.text)
+        closeButton.tintColor = UIColor(theme.text)
+        dividerLabel.textColor = UIColor(theme.muted)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard let tab = tab else { return }
+        let bounds = view.bounds
+        if let secondary = tab.secondary,
+           let top = hosts[tab.primary.id],
+           let bottom = hosts[secondary.id] {
+            let available = max(bounds.height - dividerHeight, 100)
+            let clamped = min(max(ratio, 0.15), 0.85)
+            let topHeight = available * CGFloat(clamped)
+            top.container.frame = CGRect(x: 0, y: 0, width: bounds.width, height: topHeight)
+            divider.frame = CGRect(x: 0, y: topHeight, width: bounds.width, height: dividerHeight)
+            bottom.container.frame = CGRect(
+                x: 0, y: topHeight + dividerHeight,
+                width: bounds.width, height: available - topHeight
+            )
+        } else if let host = hosts[tab.primary.id] {
+            host.container.frame = bounds
+        }
+        // Divider internals
+        let dh = divider.bounds.height
+        handle.frame = CGRect(x: 14, y: (dh - 4) / 2, width: 44, height: 4)
+        swapButton.frame = CGRect(x: 70, y: 0, width: 36, height: dh)
+        closeButton.frame = CGRect(x: 110, y: 0, width: 36, height: dh)
+        dividerLabel.sizeToFit()
+        dividerLabel.frame.origin = CGPoint(
+            x: divider.bounds.width - dividerLabel.bounds.width - 14,
+            y: (dh - dividerLabel.bounds.height) / 2
         )
-        .simultaneousGesture(TapGesture().onEnded {
-            store.focusedPaneID = pane.id
-        })
+        // Error labels pinned to pane bottom
+        for host in hosts.values {
+            let w = host.container.bounds.width - 24
+            let size = host.errorLabel.sizeThatFits(CGSize(width: w, height: 80))
+            host.errorLabel.frame = CGRect(
+                x: 12,
+                y: host.container.bounds.height - size.height - 16,
+                width: w, height: size.height + 8
+            )
+            host.errorLabel.layer.cornerRadius = 10
+            host.errorLabel.clipsToBounds = true
+        }
+    }
+
+    @objc private func dividerPanned(_ gesture: UIPanGestureRecognizer) {
+        guard let tab = tab, tab.secondary != nil else { return }
+        let available = max(view.bounds.height - dividerHeight, 100)
+        switch gesture.state {
+        case .began:
+            dragging = true
+        case .changed:
+            // Move frames directly; no SwiftUI state changes mid-drag,
+            // so the divider tracks the finger smoothly and stays visible.
+            let delta = gesture.translation(in: view).y
+            gesture.setTranslation(.zero, in: view)
+            ratio = min(max(ratio + Double(delta / available), 0.15), 0.85)
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+        case .ended, .cancelled, .failed:
+            dragging = false
+            tab.splitRatio = ratio
+        default:
+            break
+        }
+    }
+
+    @objc private func swapTapped() { store?.swapPanes() }
+
+    @objc private func closeTapped() {
+        if let pane = store?.focusedPane {
+            store?.closeSplit(keeping: pane)
+        }
+    }
+
+    @objc private func paneTapped(_ gesture: UITapGestureRecognizer) {
+        guard let container = gesture.view,
+              let idString = objc_getAssociatedObject(container, &Self.paneIDKey) as? String,
+              let id = UUID(uuidString: idString) else { return }
+        if store?.focusedPaneID != id {
+            store?.focusedPaneID = id
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
     }
 }
 

@@ -32,33 +32,33 @@ enum AdBlockDomains {
         "five-corp.com", "app-adforce.jp", "adfurikun.jp", "vungle.com",
         "applovin.com", "unityads.unity3d.com", "chartboost.com",
         "inmobi.com", "mopub.com", "fyber.com", "ironsrc.com",
-        "yandex.ru", "yandex.net", "an.yandex.ru", "mc.yandex.ru",
-        "line-scdn.net", "ads.line.me", "d.line-scdn.net",
-        "smartnews-ads.com", "gunosy.com", "popin.cc", "fout.jp",
+        "an.yandex.ru", "mc.yandex.ru",
+        "ads.line.me", "d.line-scdn.net",
+        "smartnews-ads.com", "popin.cc", "fout.jp",
         // Social trackers
-        "connect.facebook.net", "facebook.com/tr", "analytics.twitter.com",
+        "connect.facebook.net", "analytics.twitter.com",
         "ads-twitter.com", "static.ads-twitter.com", "snap.licdn.com",
         "px.ads.linkedin.com", "analytics.tiktok.com", "ads.tiktok.com",
         "business-api.tiktok.com", "ct.pinterest.com", "s.pinimg.com",
-        "bat.bing.com", "clarity.ms", "hotjar.com", "fullstory.com",
-        "mixpanel.com", "segment.com", "segment.io", "amplitude.com",
-        "heapanalytics.com", "mouseflow.com", "luckyorange.com",
-        "smartlook.com", "logrocket.com", "sentry.io", "bugsnag.com",
-        "newrelic.com", "nr-data.net", "datadoghq-browser-agent.com",
+        "bat.bing.com", "fullstory.com",
+        "amplitude.com",
+        "luckyorange.com",
+        "bugsnag.com",
+        "datadoghq-browser-agent.com",
         // Fingerprinting / data brokers
         "fingerprintjs.com", "fpjs.io", "iovation.com", "threatmetrix.com",
-        "scorecardresearch.com", "quantserve.com", "quantcount.com",
-        "comscore.com", "imrworldwide.com", "nielsen.com", "crazyegg.com",
-        "optimizely.com", "vwo.com", "abtasty.com", "kameleoon.com",
-        "onetrust.com", "cookielaw.org", "trustarc.com", "evidon.com",
-        "quantcast.com", "bluekai.com", "demdex.net", "krxd.net",
+        "quantcount.com",
+        "crazyegg.com",
+        "kameleoon.com",
+        "evidon.com",
+        "bluekai.com", "demdex.net", "krxd.net",
         "rlcdn.com", "agkn.com", "exelator.com", "mathtag.com",
         "turn.com", "simpli.fi", "adroll.com", "perfectaudience.com",
         "retargeter.com", "fetchback.com", "collect.igodigital.com",
         "exacttarget.com", "marketo.net", "mktoresp.com", "pardot.com",
-        "hubspot.com", "hs-scripts.com", "hs-analytics.net", "drift.com",
-        "intercom.io", "intercomcdn.com", "crisp.chat", "tawk.to",
-        "zendesk.com", "zdassets.com", "freshdesk.com", "olark.com",
+        "drift.com",
+        "tawk.to",
+        "olark.com",
         // Pop-under / redirect / shady
         "onclickads.net", "onclasrv.com", "onclickperformance.com",
         "popmyads.com", "popunder.net", "adspyglass.com", "clickaine.com",
@@ -117,13 +117,12 @@ enum AdBlockDomains {
         ".masthead-ad", "#masthead-ad", "tp-yt-paper-dialog[aria-label*='ad']",
         "[data-testid='placementTracking']", "[data-ad-preview]",
         ".sponsored-content", ".sponsored-post", "[data-sponsored]",
-        "[class*='sponsored']", "[class*='pr-card']", "[class*='native-ad']",
-        "[data-pr]", ".pr-banner", "#pr-banner",
+        "[class*='pr-card']", "[class*='native-ad']",
+        ".pr-banner", "#pr-banner",
         ".promoted-tweet", "[data-promoted]", ".ad-container",
         "#ad-container", ".ad-wrapper", "#ad-wrapper", ".ad-slot",
-        "#ad-slot", ".ad-unit", ".adunit", "[class^='ad-']",
-        "[id^='ad-']", "[class*='-ad-']", ".ads-container",
-        "#ads-container", ".advert", "#advert", ".adbox", "#adbox",
+        "#ad-slot", ".ad-unit", ".adunit", ".ads-container",
+        "#ads-container", ".adbox", "#adbox",
     ]
 }
 
@@ -138,7 +137,7 @@ final class AdBlockManager {
         compiling = true
         let json = Self.ruleListJSON()
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "noiseless.blocklist.v2",
+            forIdentifier: "noiseless.blocklist.v3",
             encodedContentRuleList: json
         ) { [weak self] list, error in
             DispatchQueue.main.async {
@@ -185,7 +184,14 @@ final class AdBlockManager {
         while index < selectors.count {
             let chunk = Array(selectors[index..<min(index + chunkSize, selectors.count)])
             rules.append([
-                "trigger": ["url-filter": ".*"],
+                "trigger": [
+                    "url-filter": ".*",
+                    "unless-domain": [
+                        "*duckduckgo.com", "*google.com", "*google.co.jp",
+                        "*bing.com", "*deepl.com",
+                        "*wikipedia.org",
+                    ],
+                ],
                 "action": [
                     "type": "css-display-none",
                     "selector": chunk.joined(separator: ", "),

@@ -89,7 +89,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
             controller.addUserScript(WKUserScript(
                 source: source,
                 injectionTime: .atDocumentEnd,
-                forMainFrameOnly: false,
+                forMainFrameOnly: true,
                 in: .defaultClient
             ))
         }
@@ -98,7 +98,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         controller.addUserScript(WKUserScript(
             source: Scripts.fullscreenGuard,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
+            forMainFrameOnly: true,
             in: .page
         ))
         if let list = AdBlockManager.shared.compiledList {
@@ -136,7 +136,15 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
                 DispatchQueue.main.async { self?.isLoading = view.isLoading }
             },
             webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
-                DispatchQueue.main.async { self?.estimatedProgress = view.estimatedProgress }
+                // Throttle: publishing every KVO tick re-renders the
+                // whole SwiftUI tree and makes split view feel sluggish.
+                let value = view.estimatedProgress
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if abs(self.estimatedProgress - value) > 0.03 || value >= 1 {
+                        self.estimatedProgress = value
+                    }
+                }
             },
         ]
     }
@@ -172,9 +180,9 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     /// True while this pane is one half of a split tab.
     private(set) var inSplitLayout = false
 
-    /// Video-heavy sites keep their mobile layout in split view;
-    /// forcing desktop UA + zoom there tends to break the player.
-    private var splitDesktopExcluded: Bool {
+    /// Video-heavy sites keep zoom 1.0 in split view; shrinking the
+    /// player makes controls hard to tap and can break layouts.
+    private var splitZoomExcluded: Bool {
         let h = host.lowercased()
         return ["youtube.com", "youtu.be", "nicovideo.jp", "twitch.tv",
                 "netflix.com", "abema.tv", "tver.jp"].contains {
@@ -182,37 +190,42 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         }
     }
 
-    /// In split view the pane is short, so pages feel crushed. Use a
-    /// desktop UA plus a smaller page zoom: the layout viewport becomes
-    /// wider in CSS pixels, so sites render their roomy PC layout
-    /// scaled to fit the pane instead of a squashed mobile layout.
+    /// Split start/stop must NEVER reload the page or swap the user
+    /// agent: that restarted YouTube videos from the beginning and
+    /// produced broken desktop layouts. The only adjustment is
+    /// pageZoom (applied live, no reload), which widens the layout
+    /// viewport in CSS pixels so a short pane feels less crushed.
     func setSplitLayout(_ on: Bool) {
         guard inSplitLayout != on else { return }
         inSplitLayout = on
-        updateUserAgent()
         applyZoom()
         pushSplitFlagToPage()
-        if currentURL != nil {
-            webView.reload()
-        }
     }
 
     private func pushSplitFlagToPage() {
         webView.evaluateJavaScript(
-            "window.__noiselessSplit = \(inSplitLayout ? "true" : "false");",
+            "window.__noiselessSplit = \(inSplitLayout ? "true" : "false");" +
+            "if (window.__noiselessApplySplit) window.__noiselessApplySplit();",
             in: nil, in: .page, completionHandler: nil
         )
     }
 
     private func updateUserAgent() {
-        let desktop = desktopSite || (inSplitLayout && !splitDesktopExcluded)
-        webView.customUserAgent = desktop
+        // Desktop UA only when the user explicitly asked for it.
+        webView.customUserAgent = desktopSite
             ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
             : nil
     }
 
     func applyZoom() {
-        let factor = (inSplitLayout && !splitDesktopExcluded) ? 0.62 : 1.0
+        var factor = 1.0
+        if desktopSite {
+            // Fit wide desktop layouts into the phone width instead of
+            // letting the left edge fall off-screen.
+            factor = 0.62
+        } else if inSplitLayout && !splitZoomExcluded {
+            factor = 0.8
+        }
         webView.pageZoom = CGFloat(zoom * factor)
     }
 
@@ -225,6 +238,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
 
     func applyDesktopSite() {
         updateUserAgent()
+        applyZoom()
         webView.reload()
     }
 }
@@ -438,7 +452,7 @@ extension WebPane: WKUIDelegate {
 /// A tab: one pane, or a split pair treated as a single tab.
 final class BrowserTab: ObservableObject, Identifiable {
     let id = UUID()
-    let primary: WebPane
+    var primary: WebPane
     @Published var secondary: WebPane?
     @Published var splitRatio: Double = 0.45
 
@@ -466,12 +480,12 @@ final class BrowserStore: ObservableObject {
     @Published var jsConfirm: (message: String, completion: (Bool) -> Void)?
 
     @AppStorage("themeID") var themeID: String = "mint"
-    @AppStorage("searchEngine") var searchEngineRaw: String = SearchEngine.duckduckgo.rawValue
+    @AppStorage("searchEngine") var searchEngineRaw: String = SearchEngine.google.rawValue
     @AppStorage("globalShield") var globalShield: Bool = true
 
     var theme: ThemePreset { Themes.preset(id: themeID) }
     var searchEngine: SearchEngine {
-        SearchEngine(rawValue: searchEngineRaw) ?? .duckduckgo
+        SearchEngine(rawValue: searchEngineRaw) ?? .google
     }
     var activeTab: BrowserTab? {
         tabs.first(where: { $0.id == activeTabID }) ?? tabs.first
@@ -485,6 +499,12 @@ final class BrowserStore: ObservableObject {
 
     init() {
         loadPersisted()
+        // One-time migration: default search engine is Google now,
+        // including for installs that stored the old DuckDuckGo default.
+        if !defaults.bool(forKey: "searchEngineGoogleMigrated") {
+            searchEngineRaw = SearchEngine.google.rawValue
+            defaults.set(true, forKey: "searchEngineGoogleMigrated")
+        }
         let tab = makeTab(isPrivate: false)
         tabs = [tab]
         activeTabID = tab.id
@@ -584,32 +604,21 @@ final class BrowserStore: ObservableObject {
     }
 
     func swapPanes() {
-        guard let tab = activeTab, tab.isSplit else { return }
-        // Swap by exchanging the secondary into a fresh split arrangement:
-        // simplest reliable approach is to swap URLs/titles via reload.
-        guard let secondary = tab.secondary else { return }
-        let primaryURL = tab.primary.currentURL
-        let secondaryURL = secondary.currentURL
-        if let secondaryURL = secondaryURL { tab.primary.load(secondaryURL) }
-        if let primaryURL = primaryURL { secondary.load(primaryURL) }
+        guard let tab = activeTab, let secondary = tab.secondary else { return }
+        // Exchange pane objects; the container just re-frames the same
+        // WKWebViews, so nothing reloads and playback continues.
+        tab.secondary = tab.primary
+        tab.primary = secondary
+        objectWillChange.send()
     }
 
     func closeSplit(keeping pane: WebPane) {
         guard let tab = activeTab, tab.isSplit else { return }
-        if pane.id == tab.primary.id {
-            tab.secondary = nil
-            tab.primary.setSplitLayout(false)
-            focusedPaneID = tab.primary.id
-        } else if let secondary = tab.secondary, let url = secondary.currentURL {
-            tab.secondary = nil
-            tab.primary.setSplitLayout(false)
-            tab.primary.load(url)
-            focusedPaneID = tab.primary.id
-        } else {
-            tab.secondary = nil
-            tab.primary.setSplitLayout(false)
-            focusedPaneID = tab.primary.id
-        }
+        // Keep the chosen pane object itself (no URL reload).
+        tab.primary = pane
+        tab.secondary = nil
+        pane.setSplitLayout(false)
+        focusedPaneID = pane.id
         objectWillChange.send()
     }
 
