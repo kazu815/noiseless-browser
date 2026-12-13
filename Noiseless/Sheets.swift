@@ -8,6 +8,7 @@ struct MenuSheet: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
     var openSheet: (SheetKind) -> Void
+    var onAutoTapPlace: () -> Void = {}
 
     var body: some View {
         NavigationStack {
@@ -22,6 +23,14 @@ struct MenuSheet: View {
                     }
                     Section("動画の再生速度") {
                         PlaybackRateControls(pane: pane)
+                    }
+                    Section("連打（オートタップ）") {
+                        AutoTapControls(pane: pane, onPlace: {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                onAutoTapPlace()
+                            }
+                        })
                     }
                     Section("このページ") {
                         Button {
@@ -217,6 +226,143 @@ struct PlaybackRateControls: View {
 
     private func rateLabel(_ rate: Double) -> String {
         rate == rate.rounded() ? "\(Int(rate))x" : "\(rate)x"
+    }
+}
+
+/// Auto-tap controls for the focused pane. The everyday start/stop
+/// lives in the always-visible control bar over the page; this is
+/// where the target, interval and event mode are set up.
+struct AutoTapControls: View {
+    @EnvironmentObject var store: BrowserStore
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var pane: WebPane
+    var onPlace: () -> Void
+
+    private let presets: [Double] = [50, 100, 200, 500]
+
+    private var anyAutoTapRunning: Bool {
+        store.activeTab?.panes.contains(where: { $0.autoTapPhase == .running }) ?? false
+    }
+
+    var body: some View {
+        if anyAutoTapRunning {
+            // Reachable even when the running pane is the unfocused
+            // half of a split (the controls below are per focused pane).
+            Button {
+                store.activeTab?.panes.forEach { $0.stopAutoTap() }
+            } label: {
+                Label("すべての連打を停止", systemImage: "stop.fill")
+            }
+        }
+        if pane.isStartPage {
+            Text("ページを開いてから、連打する場所を指定できます。")
+                .font(.system(size: 13))
+                .foregroundColor(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("状態")
+                    Spacer()
+                    Text(statusText)
+                        .foregroundColor(.secondary)
+                }
+                HStack {
+                    Text("間隔")
+                    Spacer()
+                    Text("\(Int(store.autoTapIntervalMs))ms（約\(perSecond)回/秒）")
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                }
+                AutoTapIntervalSlider()
+                HStack(spacing: 8) {
+                    ForEach(presets, id: \.self) { preset in
+                        Button {
+                            store.setAutoTapInterval(preset)
+                        } label: {
+                            Text("\(Int(preset))ms")
+                                .font(.system(size: 13, weight: .semibold))
+                                .monospacedDigit()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(store.autoTapIntervalMs == preset
+                                            ? store.theme.accent.opacity(0.25)
+                                            : Color.secondary.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Picker("方式", selection: Binding(
+                    get: { store.autoTapMode },
+                    set: { store.setAutoTapMode($0) }
+                )) {
+                    ForEach(AutoTapMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(modeDescription)
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.vertical, 4)
+
+            Button {
+                onPlace()
+            } label: {
+                Label(pane.autoTapPoint == nil ? "連打する場所を指定" : "連打する場所を変更",
+                      systemImage: "scope")
+            }
+            if pane.autoTapPoint != nil {
+                if pane.autoTapPhase == .running {
+                    Button {
+                        pane.stopAutoTap()
+                    } label: {
+                        Label("連打を停止", systemImage: "stop.fill")
+                    }
+                } else {
+                    Button {
+                        store.cancelAutoTapPlacement()
+                        pane.startAutoTap()
+                        dismiss()
+                    } label: {
+                        Label("連打を開始", systemImage: "play.fill")
+                    }
+                }
+                Button(role: .destructive) {
+                    pane.disableAutoTap()
+                } label: {
+                    Label("連打を解除", systemImage: "xmark")
+                }
+            }
+            Text("開始後は画面下のバーからいつでも停止できます。タブの切り替え・ページ移動・アプリを離れると自動で停止します。2分割中は上・下それぞれに場所を指定できます（先にその画面をタップして選択してください）。")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private var statusText: String {
+        switch pane.autoTapPhase {
+        case .off: return "未設定"
+        case .armed: return "待機中（場所指定済み）"
+        case .running: return "連打中"
+        }
+    }
+
+    private var perSecond: String {
+        let rate = 1000 / store.autoTapIntervalMs
+        return rate == rate.rounded() ? "\(Int(rate))" : String(format: "%.1f", rate)
+    }
+
+    private var modeDescription: String {
+        switch store.autoTapMode {
+        case .standard:
+            return "標準: 実タップと同じ順序でタッチとクリックを送ります。ほとんどのWebゲームはこれで反応します。"
+        case .click:
+            return "クリック: マウスのクリックだけを送ります。Cookie Clickerなど、標準で反応しない・二重に数える場合に。"
+        case .touch:
+            return "タッチ: タッチだけを送ります。タッチ操作専用のゲームで二重に数える場合に。"
+        }
     }
 }
 

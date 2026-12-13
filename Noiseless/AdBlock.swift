@@ -69,6 +69,9 @@ enum AdBlockDomains {
         // URL shorteners frequently abused for pop-unders (main-frame nav is
         // still allowed by load-type rule below; subresources are blocked)
         "adf.ly", "shorte.st", "bc.vc", "ouo.io", "exe.io", "shrinkme.io",
+        // Push / pop networks common on streaming sites (9anime-like)
+        "monetag.com", "richads.com", "rollerads.com", "push.house",
+        "notix.io",
     ]
 
     /// Cosmetic selectors: banners, sticky ads, cookie walls, popups.
@@ -110,6 +113,13 @@ enum AdBlockDomains {
         "#ad-container", ".ad-wrapper", "#ad-wrapper", ".ad-slot",
         "#ad-slot", ".ad-unit", ".adunit", ".ads-container",
         "#ads-container", ".adbox", "#adbox",
+        // Pop-under / fake-player layers on streaming sites
+        "[class*='popunder']", "[id*='popunder']",
+        "[class*='overlay-ad']", "[class*='ad-overlay']",
+        "[class*='fake-player']", ".interstitial-ad",
+        "iframe[src*='popads']", "iframe[src*='propellerads']",
+        "iframe[src*='adsterra']", "iframe[src*='exoclick']",
+        "iframe[src*='monetag']", "iframe[src*='onclickads']",
     ]
 }
 
@@ -124,7 +134,7 @@ final class AdBlockManager {
         compiling = true
         let json = Self.ruleListJSON()
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "noiseless.blocklist.v5",
+            forIdentifier: "noiseless.blocklist.v6",
             encodedContentRuleList: json
         ) { [weak self] list, error in
             DispatchQueue.main.async {

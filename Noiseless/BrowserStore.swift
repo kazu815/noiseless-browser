@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import WebKit
+import AVFoundation
 
 struct Bookmark: Identifiable, Codable, Hashable {
     var id = UUID()
@@ -28,6 +29,29 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         case .duckduckgo: return URL(string: "https://duckduckgo.com/?q=\(encoded)")
         case .google: return URL(string: "https://www.google.com/search?q=\(encoded)")
         case .bing: return URL(string: "https://www.bing.com/search?q=\(encoded)")
+        }
+    }
+}
+
+/// Auto-tap (連打) state for one pane. The target point is stored
+/// per pane, so each half of a split tab can have its own marker.
+enum AutoTapPhase {
+    case off        // no target set
+    case armed      // target set, not tapping
+    case running    // tapping on a timer
+}
+
+/// Which synthetic event family an auto-tap fires (see Scripts.autoTap).
+enum AutoTapMode: String, CaseIterable, Identifiable {
+    case standard   // pointer + touch + compatibility mouse (real-tap sequence)
+    case click      // mouse down/up/click only
+    case touch      // pointer + touch only
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .standard: return "標準"
+        case .click: return "クリック"
+        case .touch: return "タッチ"
         }
     }
 }
@@ -62,6 +86,21 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     @Published var isTranslated = false
     @Published var playbackRate: Double = 1.0
     @Published var errorMessage: String?
+
+    // Auto-tap (連打). Point is a fraction of the pane bounds
+    // (0...1 on both axes), which maps exactly onto the CSS viewport
+    // regardless of pageZoom / split size; Scripts.autoTap converts
+    // it to client coordinates in the page. Interval and mode are
+    // global settings mirrored onto every pane by BrowserStore and
+    // persisted in UserDefaults.
+    @Published var autoTapPhase: AutoTapPhase = .off
+    @Published var autoTapPoint: CGPoint?
+    @Published var autoTapIntervalMs: Double = 100
+    @Published var autoTapMode: AutoTapMode = .standard
+    private var autoTapTimer: Timer?
+    private var autoTapInFlightToken: Int?
+    private var autoTapSentAt: Date?
+    private var autoTapToken = 0
 
     var onBlocked: ((Int) -> Void)?
     var onNavigate: ((String, String) -> Void)?   // url, title
@@ -124,12 +163,68 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     var needsReloadOnVisible = false
     private var lastRecoveryReload: Date?
     private var lastXLoginRedirect: Date?
+    /// Set when the WebContent process died and no reload has been
+    /// issued yet. Lets a cooldown-blocked forced reload retry
+    /// instead of leaving a dead, forever-loading surface.
+    private var webContentTerminated = false
+    private var recoveryRetryScheduled = false
+    /// Last video position reported by the stall watchdog / recovery
+    /// probe, so a process-death reload can still resume near the
+    /// right place on YouTube (the 'stalled' message contract is
+    /// unchanged; this is only remembered natively).
+    private var lastKnownVideoTime: Double = 0
+    private var lastKnownVideoTimeAt: Date?
+    /// Incremented on every navigation start/finish/fail so a stale
+    /// load watchdog can never fire against a newer navigation.
+    private var navigationWatchdogGeneration = 0
+    private var lastFailedRetryAt: Date?
+    private var lastFailedRetryURL: String?
+    private var foregroundProbeGeneration = 0
+    private var lastCompletedForegroundProbeGeneration = 0
+
+    // Pane geometry (updated by the container on every layout pass).
+    // Drives the small-pane video fit and the settled pageZoom
+    // factor without ever reloading the page.
+    private(set) var lastKnownPaneSize: CGSize = .zero
+    private var splitZoomFactor: Double = 1.0
+    private var paneFitStyleApplied = false
+    private var lastResizeDispatchAt: Date?
+
+    /// How much geometry reconciliation a layout change needs.
+    /// `.full` also exits any fake (in-pane) fullscreen via
+    /// Scripts.layoutReset — correct when leaving split view, but
+    /// WRONG for a divider drag / swap / rotation while split, where
+    /// it visibly kicked the video out of pane-fullscreen and left
+    /// its bottom clipped. `.resizeOnly` keeps fake fullscreen and
+    /// only re-fires resize so the player refits the new pane size.
+    enum LayoutNormalizeMode {
+        case full
+        case resizeOnly
+    }
+
+    /// .playback + .mixWithOthers, asserted before any WKWebView is
+    /// created and again when media starts, so the session is never
+    /// in a deactivated / interrupting state when a video begins.
+    /// This mixes with OTHER apps; it cannot make two panes' audible
+    /// videos play at once — each pane is a separate WebContent
+    /// process and iOS arbitrates a single media session for the
+    /// app, pausing one when the other starts. No resume loop is
+    /// layered on top: that was the build-18 alternating-stop bug.
+    static func ensureMixingAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default,
+                                 options: [.mixWithOthers, .allowAirPlay,
+                                           .allowBluetoothA2DP])
+        try? session.setActive(true)
+    }
 
     init(isPrivate: Bool) {
         self.isPrivate = isPrivate
+        Self.ensureMixingAudioSession()
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = true
         // Real element fullscreen (YouTube's button): without this,
         // WKWebView reports fullscreen as unavailable on iPhone.
         config.preferences.isElementFullscreenEnabled = true
@@ -147,6 +242,14 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init()
         messageHandler.pane = self
+        let storedInterval = UserDefaults.standard.double(forKey: "autoTapIntervalMs")
+        if storedInterval > 0 {
+            autoTapIntervalMs = min(max(storedInterval, 50), 1000)
+        }
+        if let raw = UserDefaults.standard.string(forKey: "autoTapMode"),
+           let mode = AutoTapMode(rawValue: raw) {
+            autoTapMode = mode
+        }
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -198,6 +301,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     }
 
     deinit {
+        autoTapTimer?.invalidate()
         observations.forEach { $0.invalidate() }
         webView.configuration.userContentController
             .removeScriptMessageHandler(forName: "noiseless", contentWorld: .defaultClient)
@@ -211,6 +315,10 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     }
 
     func load(_ url: URL) {
+        // Navigating away must never keep tapping the next page at
+        // the old coordinates. The marker stays armed so the user
+        // can deliberately restart on the new page.
+        stopAutoTap()
         errorMessage = nil
         isTranslated = false
         webView.load(URLRequest(url: url))
@@ -246,10 +354,150 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     func setSplitLayout(_ on: Bool) {
         guard inSplitLayout != on else { return }
         inSplitLayout = on
+        if !on {
+            // Back to a full-height pane: undo the small-pane zoom
+            // and video-fit style so nothing stays shrunk.
+            splitZoomFactor = 1.0
+        }
         applyZoom()
+        applyPaneFitStyleIfNeeded()
         Self.installUserScripts(
             on: webView.configuration.userContentController, split: on)
         pushSplitFlagToPage()
+    }
+
+    /// Container layout pass: remember the real pane size and keep
+    /// the small-pane video fit in sync live (crossing the fit
+    /// threshold while dragging the divider shrinks/grows the video
+    /// immediately). Cheap when nothing changed; never reloads.
+    func paneFrameDidChange(size: CGSize, dividerDragging: Bool) {
+        guard size.width > 0, size.height > 0 else { return }
+        let changed = abs(size.width - lastKnownPaneSize.width) > 0.5
+            || abs(size.height - lastKnownPaneSize.height) > 0.5
+        lastKnownPaneSize = size
+        guard changed else { return }
+        applyPaneFitStyleIfNeeded()
+        if dividerDragging {
+            dispatchResizeToPageThrottled()
+        }
+    }
+
+    /// Divider drag / swap / rotation finished: settle the pageZoom
+    /// factor for the final pane height (quantized, applied once —
+    /// changing pageZoom continuously mid-drag caused relayout jank
+    /// and shifting touch targets), refit video, and let the page
+    /// recompute layout. Fake fullscreen is preserved.
+    func paneGeometryDidSettle(size: CGSize) {
+        if size.width > 0, size.height > 0 {
+            lastKnownPaneSize = size
+        }
+        updateSplitZoomFactor()
+        applyZoom()
+        applyPaneFitStyleIfNeeded()
+        dispatchResizeToPage()
+    }
+
+    private func updateSplitZoomFactor() {
+        guard inSplitLayout, !desktopSite, !splitZoomExcluded,
+              lastKnownPaneSize.height > 0 else {
+            splitZoomFactor = 1.0
+            return
+        }
+        let height = Double(lastKnownPaneSize.height)
+        // Only a genuinely short pane shrinks, gradually, floored at
+        // 0.75: the old blanket 0.8 split zoom distorted responsive
+        // layouts. Video sites are excluded (their player is fitted
+        // by height instead; shrinking pageZoom would not change a
+        // 16:9 player's rendered height, only make controls tiny).
+        let raw = height >= 300 ? 1.0 : max(0.75, height / 300.0)
+        splitZoomFactor = (raw * 20).rounded() / 20
+    }
+
+    /// When a split pane is shorter than a 16:9 player at pane
+    /// width, the video's bottom (controls) falls below the pane
+    /// and looks clipped. Cap video/player height at the pane
+    /// height (100vh inside a WKWebView is the pane) so the whole
+    /// player fits and shrinks with the pane. Hysteresis avoids
+    /// flicker around the threshold. Removed again when the pane
+    /// is tall enough or split ends. Style-only: no reload, no
+    /// scroll or DOM restructuring, so touch targets stay put.
+    private func applyPaneFitStyleIfNeeded() {
+        let size = lastKnownPaneSize
+        var needed = false
+        if inSplitLayout, size.width > 0, size.height > 0 {
+            let playerHeight = size.width * 9.0 / 16.0
+            needed = paneFitStyleApplied
+                ? size.height < playerHeight + 24
+                : size.height < playerHeight + 8
+        }
+        guard needed != paneFitStyleApplied else { return }
+        paneFitStyleApplied = needed
+        let js: String
+        if needed {
+            js = """
+            (function() {
+              try {
+                var s = document.getElementById('noiseless-pane-fit');
+                if (!s) {
+                  s = document.createElement('style');
+                  s.id = 'noiseless-pane-fit';
+                  (document.head || document.documentElement).appendChild(s);
+                }
+                s.textContent =
+                  'video{max-height:100vh!important;max-height:100dvh!important;' +
+                  'max-width:100%!important;object-fit:contain!important}' +
+                  '.html5-video-player,#movie_player,.player-container' +
+                  '{max-height:100vh!important;max-height:100dvh!important}';
+              } catch(e) {}
+              try { window.dispatchEvent(new Event('resize')); } catch(e) {}
+              return true;
+            })()
+            """
+        } else {
+            js = """
+            (function() {
+              try {
+                var s = document.getElementById('noiseless-pane-fit');
+                if (s) s.remove();
+              } catch(e) {}
+              try { window.dispatchEvent(new Event('resize')); } catch(e) {}
+              return true;
+            })()
+            """
+        }
+        webView.evaluateJavaScript(js, in: nil, in: .page,
+                                   completionHandler: nil)
+    }
+
+    private func dispatchResizeToPageThrottled() {
+        if let last = lastResizeDispatchAt,
+           Date().timeIntervalSince(last) < 0.15 {
+            return
+        }
+        dispatchResizeToPage()
+    }
+
+    /// Resize-only layout nudge: players/responsive layouts refit
+    /// the current pane size. Deliberately does NOT call
+    /// __noiselessExitFakeFullscreen, so pane-fullscreen survives
+    /// divider drags, swaps and rotations.
+    private func dispatchResizeToPage() {
+        lastResizeDispatchAt = Date()
+        let js = """
+        (function() {
+          try {
+            var fire = function() {
+              window.dispatchEvent(new Event('resize'));
+              void document.documentElement.offsetHeight;
+            };
+            fire();
+            setTimeout(fire, 150);
+          } catch(e) {}
+          return true;
+        })()
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .page,
+                                   completionHandler: nil)
     }
 
     /// Reconcile every piece of geometry that can drift across split
@@ -260,7 +508,7 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     /// the fix for YouTube's layout and touch positions being wildly
     /// offset after unsplitting. It never reloads and never scrolls
     /// the page back to the top.
-    func normalizeLayout() {
+    func normalizeLayout(mode: LayoutNormalizeMode = .full) {
         let scrollView = webView.scrollView
         webView.transform = .identity
         scrollView.transform = .identity
@@ -274,57 +522,116 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         if scrollView.scrollIndicatorInsets != .zero {
             scrollView.scrollIndicatorInsets = .zero
         }
-        // A leftover pinch zoom scales rendering but not the layout
-        // viewport, which reads as "touch position is shifted".
-        if abs(scrollView.zoomScale - 1) > 0.01 {
-            scrollView.setZoomScale(1, animated: false)
-        }
-        // Clamp an out-of-range offset (can happen when the pane
-        // shrinks/grows) without otherwise moving the scroll position.
-        let maxX = max(scrollView.contentSize.width - scrollView.bounds.width, 0)
-        let maxY = max(scrollView.contentSize.height - scrollView.bounds.height, 0)
-        let clamped = CGPoint(
-            x: min(max(scrollView.contentOffset.x, 0), maxX),
-            y: min(max(scrollView.contentOffset.y, 0), maxY)
-        )
-        if clamped != scrollView.contentOffset, scrollView.contentSize != .zero {
-            scrollView.contentOffset = clamped
+        if mode == .full {
+            // A leftover pinch zoom scales rendering but not the layout
+            // viewport, which reads as "touch position is shifted".
+            // Skipped in resizeOnly mode: resetting zoom/scroll under
+            // an active pane-fullscreen is exactly the kind of extra
+            // native reset that made the video jump/clip on resize.
+            if abs(scrollView.zoomScale - 1) > 0.01 {
+                scrollView.setZoomScale(1, animated: false)
+            }
+            // Clamp an out-of-range offset (can happen when the pane
+            // shrinks/grows) without otherwise moving the scroll position.
+            let maxX = max(scrollView.contentSize.width - scrollView.bounds.width, 0)
+            let maxY = max(scrollView.contentSize.height - scrollView.bounds.height, 0)
+            let clamped = CGPoint(
+                x: min(max(scrollView.contentOffset.x, 0), maxX),
+                y: min(max(scrollView.contentOffset.y, 0), maxY)
+            )
+            if clamped != scrollView.contentOffset, scrollView.contentSize != .zero {
+                scrollView.contentOffset = clamped
+            }
         }
         applyZoom()
-        pushSplitFlagToPage()
-        webView.evaluateJavaScript(
-            Scripts.layoutReset, in: nil, in: .page, completionHandler: nil)
+        applyPaneFitStyleIfNeeded()
+        if mode == .full || inSplitLayout {
+            // In split this only re-asserts inline playback; with
+            // split off it also exits leftover fake fullscreen.
+            pushSplitFlagToPage()
+        }
+        switch mode {
+        case .full:
+            webView.evaluateJavaScript(
+                Scripts.layoutReset, in: nil, in: .page, completionHandler: nil)
+        case .resizeOnly:
+            // layoutReset would exit fake fullscreen; a resize is
+            // all a pane-size change needs.
+            dispatchResizeToPage()
+        }
     }
 
     /// Reload after a WebContent process death / unrecoverable stall,
     /// at most once per cooldown so a crashing page cannot loop.
     /// For YouTube watch pages the current time is carried over as
     /// &t= so the video resumes near where it froze.
-    func recoveryReload(videoTime: Double = 0, force: Bool = false) {
+    @discardableResult
+    func recoveryReload(videoTime: Double = 0, force: Bool = false) -> Bool {
         guard let url = webView.url,
-              url.scheme == "http" || url.scheme == "https" else { return }
+              url.scheme == "http" || url.scheme == "https" else { return false }
         // Stall reloads are limited to once a minute; a dead
         // WebContent process (force) may reload sooner, since reload
         // is the only way back, but still not in a tight crash loop.
         let cooldown: TimeInterval = force ? 10 : 60
-        if let last = lastRecoveryReload,
-           Date().timeIntervalSince(last) < cooldown {
-            return
+        if let last = lastRecoveryReload {
+            let elapsed = Date().timeIntervalSince(last)
+            if elapsed < cooldown {
+                // A dead process must not be dropped on the floor
+                // just because a stall reload happened recently:
+                // retry once the cooldown expires (if still dead),
+                // otherwise the pane sits loading forever.
+                if force, webContentTerminated, !recoveryRetryScheduled {
+                    recoveryRetryScheduled = true
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + (cooldown - elapsed) + 0.5
+                    ) { [weak self] in
+                        guard let strongSelf = self else { return }
+                        strongSelf.recoveryRetryScheduled = false
+                        guard strongSelf.webContentTerminated else { return }
+                        if strongSelf.webView.window != nil {
+                            strongSelf.recoveryReload(force: true)
+                        } else {
+                            strongSelf.needsReloadOnVisible = true
+                        }
+                    }
+                }
+                return false
+            }
         }
         lastRecoveryReload = Date()
         needsReloadOnVisible = false
+        webContentTerminated = false
         errorMessage = nil
-        if videoTime > 5, host.contains("youtube."),
+        stopAutoTap()
+        // Carry the freshest known position: the caller's, or the
+        // last one the stall watchdog reported (process death has
+        // no caller-supplied time).
+        var resumeTime = videoTime
+        if resumeTime <= 5, let reportedAt = lastKnownVideoTimeAt,
+           Date().timeIntervalSince(reportedAt) < 600 {
+            resumeTime = lastKnownVideoTime
+        }
+        let lowerHost = host.lowercased()
+        let isYouTube = lowerHost == "youtu.be"
+            || lowerHost.contains("youtube.")
+        if resumeTime > 5, isYouTube,
            var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             var items = (components.queryItems ?? []).filter { $0.name != "t" }
-            items.append(URLQueryItem(name: "t", value: String(Int(videoTime))))
+            items.append(URLQueryItem(name: "t", value: String(Int(resumeTime))))
             components.queryItems = items
             if let resumed = components.url {
                 webView.load(URLRequest(url: resumed))
-                return
+                return true
             }
         }
         webView.reload()
+        return true
+    }
+
+    private func rememberVideoTime(_ time: Double) {
+        guard time > 0 else { return }
+        lastKnownVideoTime = time
+        lastKnownVideoTimeAt = Date()
     }
 
     /// Gentle foreground recovery: ask the page whether its video is
@@ -334,27 +641,67 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     /// cannot recreate the alternating-stop fight between panes.
     func recoverMediaAfterForeground() {
         guard !isStartPage else { return }
-        normalizeLayout()
+        // The process died while backgrounded: probing a dead page
+        // is pointless, reload straight away (cooldown-guarded,
+        // with retry if the cooldown blocks it).
+        if needsReloadOnVisible || webContentTerminated {
+            recoveryReload(force: true)
+            return
+        }
+        // resizeOnly: returning to the app must not kick a video
+        // out of pane-fullscreen.
+        normalizeLayout(mode: .resizeOnly)
+        foregroundProbeGeneration += 1
+        let generation = foregroundProbeGeneration
+        // If the page's JS never answers (hung WebContent), the
+        // probe completion simply never fires and the pane would
+        // sit loading forever. Time out and reload — but never
+        // while audio is actually playing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let strongSelf = self,
+                  strongSelf.foregroundProbeGeneration == generation,
+                  strongSelf.lastCompletedForegroundProbeGeneration != generation,
+                  strongSelf.webView.window != nil,
+                  !strongSelf.isPlayingAudio,
+                  !strongSelf.isStartPage else { return }
+            strongSelf.recoveryReload()
+        }
         webView.evaluateJavaScript(
             Scripts.mediaRecoveryProbe, in: nil, in: .defaultClient
         ) { [weak self] result in
-            guard let strongSelf = self,
-                  let value = (try? result.get()) as? String else { return }
-            let parts = value.split(separator: "|")
-            let state = parts.first.map(String.init) ?? ""
-            let time = parts.count > 1 ? Double(parts[1]) ?? 0 : 0
-            guard state == "stalled" || state == "error" else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                guard let strongSelf = self, strongSelf.webView.window != nil
-                else { return }
-                strongSelf.webView.evaluateJavaScript(
-                    Scripts.mediaRecoveryProbe, in: nil, in: .defaultClient
-                ) { [weak self] second in
-                    guard let strongSelf = self,
-                          let value2 = (try? second.get()) as? String else { return }
-                    let state2 = value2.split(separator: "|").first.map(String.init) ?? ""
-                    if state2 == "stalled" || state2 == "error" {
-                        strongSelf.recoveryReload(videoTime: time)
+            DispatchQueue.main.async {
+                self?.lastCompletedForegroundProbeGeneration = generation
+                guard let strongSelf = self,
+                      strongSelf.foregroundProbeGeneration == generation,
+                      let value = (try? result.get()) as? String else { return }
+                let parts = value.split(separator: "|")
+                let state = parts.first.map(String.init) ?? ""
+                let time = parts.count > 1 ? Double(parts[1]) ?? 0 : 0
+                strongSelf.rememberVideoTime(time)
+                guard state == "stalled" || state == "error" else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    guard let strongSelf = self, strongSelf.webView.window != nil,
+                          !strongSelf.isPlayingAudio
+                    else { return }
+                    strongSelf.webView.evaluateJavaScript(
+                        Scripts.mediaRecoveryProbe, in: nil, in: .defaultClient
+                    ) { [weak self] second in
+                        DispatchQueue.main.async {
+                            guard let strongSelf = self,
+                                  let value2 = (try? second.get()) as? String
+                            else { return }
+                            let parts2 = value2.split(separator: "|")
+                            let state2 = parts2.first.map(String.init) ?? ""
+                            // Resume from the freshest position, not
+                            // the one from before the 4s wait.
+                            let time2 = parts2.count > 1
+                                ? Double(parts2[1]) ?? time : time
+                            strongSelf.rememberVideoTime(time2)
+                            if (state2 == "stalled" || state2 == "error"),
+                               !strongSelf.isPlayingAudio {
+                                strongSelf.recoveryReload(videoTime: time2)
+                            }
+                        }
                     }
                 }
             }
@@ -363,8 +710,8 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
 
     /// Called when this pane becomes the visible one again.
     func paneBecameVisible() {
-        if needsReloadOnVisible {
-            recoveryReload()
+        if needsReloadOnVisible || webContentTerminated {
+            recoveryReload(force: webContentTerminated)
         } else {
             normalizeLayout()
         }
@@ -423,16 +770,26 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
     }
 
     func applyZoom() {
-        // Normal and split display use pageZoom 1.0 (times the user's
-        // own zoom): the old split shrink (0.8) distorted responsive
-        // layouts and made elements overlap / fall off the left edge.
+        // Normal display uses pageZoom 1.0 (times the user's own
+        // zoom). In split, only a genuinely short pane on a
+        // non-video site shrinks gradually (splitZoomFactor, settled
+        // once per divider drag): the old blanket 0.8 split shrink
+        // distorted responsive layouts and made elements overlap /
+        // fall off the left edge, so tall panes stay at 1.0.
         var factor = 1.0
         if desktopSite {
             // Fit wide desktop layouts into the phone width instead of
             // letting the left edge fall off-screen.
             factor = 0.62
+        } else if inSplitLayout {
+            factor = splitZoomFactor
         }
-        webView.pageZoom = CGFloat(zoom * factor)
+        let target = CGFloat(zoom * factor)
+        // Assigning pageZoom relayouts the page; skip no-op writes
+        // so normalize passes cannot shift layout/touch targets.
+        if abs(webView.pageZoom - target) > 0.001 {
+            webView.pageZoom = target
+        }
     }
 
     func applyTextScale() {
@@ -474,6 +831,103 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
         applyZoom()
         webView.reload()
     }
+
+    // MARK: Auto-tap (連打)
+    //
+    // A native timer fires one synthetic tap (Scripts.autoTap) per
+    // interval. Native-side timing keeps the stop button authoritative:
+    // stopping invalidates the timer immediately, with no JS interval
+    // left running in the page. At most one evaluateJavaScript is in
+    // flight (a hung page cannot build up a queued burst of taps);
+    // if a call has not completed within 1.5s the next tick may fire
+    // anyway so a single lost completion cannot stall tapping forever.
+    //
+    // Safety stops (marker stays armed, user restarts deliberately):
+    // main-frame navigation, tab switch away, split close displacing
+    // this pane into a background tab, app backgrounding, ClassRoom
+    // overlay, and WebContent process death. Closing the tab stops
+    // and invalidates the timer outright (see BrowserStore.closeTab).
+
+    func setAutoTapPoint(normalized point: CGPoint) {
+        stopAutoTap()
+        autoTapPoint = CGPoint(
+            x: min(max(point.x, 0.002), 0.998),
+            y: min(max(point.y, 0.002), 0.998)
+        )
+        autoTapPhase = .armed
+    }
+
+    func startAutoTap() {
+        guard autoTapPoint != nil, !isStartPage else { return }
+        autoTapTimer?.invalidate()
+        autoTapInFlightToken = nil
+        autoTapPhase = .running
+        fireAutoTap()
+        scheduleAutoTapTimer()
+    }
+
+    /// Stop tapping, keeping the marker armed for a deliberate restart.
+    func stopAutoTap() {
+        autoTapTimer?.invalidate()
+        autoTapTimer = nil
+        autoTapInFlightToken = nil
+        if autoTapPhase == .running {
+            autoTapPhase = autoTapPoint == nil ? .off : .armed
+        }
+    }
+
+    /// Stop and forget the target entirely (marker and control bar go away).
+    func disableAutoTap() {
+        stopAutoTap()
+        autoTapPoint = nil
+        autoTapPhase = .off
+    }
+
+    func setAutoTapInterval(_ ms: Double) {
+        let clamped = min(max(ms, 50), 1000)
+        guard clamped != autoTapIntervalMs else { return }
+        autoTapIntervalMs = clamped
+        if autoTapPhase == .running {
+            scheduleAutoTapTimer()
+        }
+    }
+
+    private func scheduleAutoTapTimer() {
+        autoTapTimer?.invalidate()
+        let interval = autoTapIntervalMs / 1000.0
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.fireAutoTap()
+        }
+        // Small tolerance lets the system coalesce wakeups; at 50ms
+        // this is 5ms, imperceptible for a clicker game.
+        timer.tolerance = min(0.01, interval * 0.1)
+        RunLoop.main.add(timer, forMode: .common)
+        autoTapTimer = timer
+    }
+
+    private func fireAutoTap() {
+        guard autoTapPhase == .running, let point = autoTapPoint else { return }
+        if autoTapInFlightToken != nil,
+           let sentAt = autoTapSentAt,
+           Date().timeIntervalSince(sentAt) < 1.5 {
+            return
+        }
+        autoTapToken += 1
+        let token = autoTapToken
+        autoTapInFlightToken = token
+        autoTapSentAt = Date()
+        webView.evaluateJavaScript(
+            Scripts.autoTap(fracX: Double(point.x), fracY: Double(point.y),
+                            mode: autoTapMode.rawValue),
+            in: nil, in: .page
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                if self?.autoTapInFlightToken == token {
+                    self?.autoTapInFlightToken = nil
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Script messages (isolated world only)
@@ -488,15 +942,57 @@ extension WebPane {
                 let count = body["count"] as? Int ?? 1
                 self?.onBlocked?(count)
             case "media":
-                self?.isPlayingAudio = body["playing"] as? Bool ?? false
+                let playing = body["playing"] as? Bool ?? false
+                self?.isPlayingAudio = playing
+                if playing {
+                    // Re-assert the mixing session at playback start
+                    // (never paired with resuming the other pane).
+                    WebPane.ensureMixingAudioSession()
+                }
+            case "fullscreen":
+                // Native fullscreen hides the auto-tap stop bar.
+                // Split fake-fullscreen stays in the pane (and does
+                // not report here), so tapping may continue there.
+                if let strongSelf = self, !strongSelf.inSplitLayout {
+                    strongSelf.stopAutoTap()
+                }
             case "stalled":
                 // Video stuck buffering for 25s+ (watchdog in
-                // mediaWatcher). Reload only if on screen; the
-                // cooldown in recoveryReload prevents loops.
+                // mediaWatcher). The report can race a recovery, so
+                // re-probe before reloading: a video that is playing
+                // again (or was paused on purpose) must never be
+                // reloaded. Reload only if on screen; the cooldown
+                // in recoveryReload prevents loops.
                 guard let strongSelf = self,
-                      strongSelf.webView.window != nil else { return }
+                      strongSelf.webView.window != nil,
+                      !strongSelf.isPlayingAudio else { return }
                 let time = (body["time"] as? NSNumber)?.doubleValue ?? 0
-                strongSelf.recoveryReload(videoTime: time)
+                strongSelf.rememberVideoTime(time)
+                strongSelf.webView.evaluateJavaScript(
+                    Scripts.mediaRecoveryProbe, in: nil, in: .defaultClient
+                ) { [weak self] result in
+                    DispatchQueue.main.async {
+                        guard let strongSelf = self,
+                              strongSelf.webView.window != nil,
+                              !strongSelf.isPlayingAudio else { return }
+                        guard let value = (try? result.get()) as? String else {
+                            // Page JS is not answering at all and no
+                            // navigation is in flight: treat as hung.
+                            if !strongSelf.webView.isLoading {
+                                strongSelf.recoveryReload(videoTime: time)
+                            }
+                            return
+                        }
+                        let parts = value.split(separator: "|")
+                        let state = parts.first.map(String.init) ?? ""
+                        let probeTime = parts.count > 1
+                            ? Double(parts[1]) ?? time : time
+                        strongSelf.rememberVideoTime(probeTime)
+                        if state == "stalled" || state == "error" {
+                            strongSelf.recoveryReload(videoTime: probeTime)
+                        }
+                    }
+                }
             default:
                 break
             }
@@ -624,8 +1120,14 @@ extension WebPane: WKNavigationDelegate {
     /// pane is shown again.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         DispatchQueue.main.async { [weak self] in
+            self?.stopAutoTap()
             guard let strongSelf = self, !strongSelf.isStartPage else { return }
+            strongSelf.webContentTerminated = true
+            strongSelf.navigationWatchdogGeneration += 1
             if webView.window != nil {
+                // If the cooldown blocks this, recoveryReload
+                // schedules a retry while webContentTerminated
+                // stays set, instead of leaving a dead surface.
                 strongSelf.recoveryReload(force: true)
             } else {
                 strongSelf.needsReloadOnVisible = true
@@ -633,9 +1135,42 @@ extension WebPane: WKNavigationDelegate {
         }
     }
 
+    /// Any main-frame navigation (link tap — including one an
+    /// auto-tap itself triggered — reload, back/forward) stops
+    /// auto-tap before the new page can be tapped at the old spot.
+    /// Same-document changes (SPA / hash) do not fire this, so a
+    /// game that never navigates keeps tapping.
+    func webView(_ webView: WKWebView,
+                 didStartProvisionalNavigation navigation: WKNavigation!) {
+        stopAutoTap()
+        // Infinite-load watchdog: a main-frame navigation still
+        // loading after 35s with little progress, on screen, and
+        // with no audio playing is the "一生ロード中" state. One
+        // cooldown-limited reload; a playing video (YouTube often
+        // keeps isLoading true while streaming) is never touched,
+        // and any finish/fail/new navigation cancels the check.
+        navigationWatchdogGeneration += 1
+        let generation = navigationWatchdogGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35) { [weak self] in
+            guard let strongSelf = self,
+                  strongSelf.navigationWatchdogGeneration == generation,
+                  strongSelf.webView.isLoading,
+                  strongSelf.webView.estimatedProgress < 0.85,
+                  strongSelf.webView.window != nil,
+                  !strongSelf.isPlayingAudio,
+                  !strongSelf.isStartPage else { return }
+            strongSelf.recoveryReload()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        navigationWatchdogGeneration += 1
         needsReloadOnVisible = false
+        webContentTerminated = false
         applyZoom()
+        // A fresh document has no pane-fit style yet.
+        paneFitStyleApplied = false
+        applyPaneFitStyleIfNeeded()
         if playbackRate != 1.0 { applyPlaybackRate() }
         pushSplitFlagToPage()
         if textScale != 100 { applyTextScale() }
@@ -648,9 +1183,38 @@ extension WebPane: WKNavigationDelegate {
     func webView(_ webView: WKWebView,
                  didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
+        navigationWatchdogGeneration += 1
         let nsError = error as NSError
         // Ignore cancellations caused by our own policy redirects.
         if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+            return
+        }
+        // Transient network failures (connection lost / timeout /
+        // cannot connect — common when returning from background)
+        // get one bounded retry of the failing URL instead of a
+        // dead error page. Same URL at most once per 2 minutes.
+        let transientCodes: Set<Int> = [
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorTimedOut,
+            NSURLErrorCannotConnectToHost,
+        ]
+        if nsError.domain == NSURLErrorDomain,
+           transientCodes.contains(nsError.code),
+           let failing = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
+           let failingURL = URL(string: failing),
+           failingURL.scheme == "http" || failingURL.scheme == "https",
+           webView.window != nil,
+           (lastFailedRetryURL != failing
+            || (lastFailedRetryAt.map { Date().timeIntervalSince($0) > 120 } ?? true)) {
+            lastFailedRetryURL = failing
+            lastFailedRetryAt = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let strongSelf = self,
+                      strongSelf.webView.window != nil,
+                      !strongSelf.webView.isLoading else { return }
+                strongSelf.errorMessage = nil
+                strongSelf.webView.load(URLRequest(url: failingURL))
+            }
             return
         }
         DispatchQueue.main.async { [weak self] in
@@ -769,6 +1333,16 @@ final class BrowserStore: ObservableObject {
     @AppStorage("searchEngine") var searchEngineRaw: String = SearchEngine.google.rawValue
     @AppStorage("globalShield") var globalShield: Bool = true
     @AppStorage("classroomButtonEnabled") var classroomButtonEnabled: Bool = true
+    /// True while the user is choosing an auto-tap target: a tap
+    /// anywhere on the content sets that pane's marker instead of
+    /// reaching the page.
+    @Published var autoTapPlacing = false
+    @AppStorage("autoTapIntervalMs") var autoTapIntervalMs: Double = 100
+    @AppStorage("autoTapMode") var autoTapModeRaw: String = AutoTapMode.standard.rawValue
+
+    var autoTapMode: AutoTapMode {
+        AutoTapMode(rawValue: autoTapModeRaw) ?? .standard
+    }
 
     var theme: ThemePreset { Themes.preset(id: themeID) }
     var searchEngine: SearchEngine {
@@ -800,6 +1374,55 @@ final class BrowserStore: ObservableObject {
             self?.tabs.forEach { $0.panes.forEach { $0.applyShield() } }
         }
         AdBlockManager.shared.compileIfNeeded()
+    }
+
+    // MARK: Auto-tap (連打) coordination
+
+    /// Enter target-placement mode. Anything currently tapping in
+    /// the visible tab stops first, so taps cannot land while the
+    /// user is choosing the new spot.
+    func beginAutoTapPlacement() {
+        activeTab?.panes.forEach { $0.stopAutoTap() }
+        autoTapPlacing = true
+    }
+
+    func cancelAutoTapPlacement() {
+        autoTapPlacing = false
+    }
+
+    /// A placement tap landed on `pane` at a normalized position.
+    /// The marker is armed but does not start until the user presses
+    /// 開始 in the control bar / menu.
+    func completeAutoTapPlacement(pane: WebPane, normalized point: CGPoint) {
+        autoTapPlacing = false
+        guard !pane.isStartPage else { return }
+        pane.setAutoTapPoint(normalized: point)
+        focusedPaneID = pane.id
+    }
+
+    /// Interval is a global, persisted setting mirrored to all panes
+    /// (running panes retime immediately).
+    func setAutoTapInterval(_ ms: Double) {
+        let clamped = (min(max(ms, 50), 1000) / 5).rounded() * 5
+        autoTapIntervalMs = clamped
+        tabs.forEach { $0.panes.forEach { $0.setAutoTapInterval(clamped) } }
+    }
+
+    func setAutoTapMode(_ mode: AutoTapMode) {
+        autoTapModeRaw = mode.rawValue
+        tabs.forEach { $0.panes.forEach { $0.autoTapMode = mode } }
+    }
+
+    /// Stop every running auto-tap (backgrounding, ClassRoom overlay).
+    func stopAllAutoTap() {
+        autoTapPlacing = false
+        tabs.forEach { $0.panes.forEach { $0.stopAutoTap() } }
+    }
+
+    /// A pane that is no longer on screen must not keep tapping:
+    /// its stop button would be unreachable.
+    private func stopAutoTap(in tab: BrowserTab) {
+        tab.panes.forEach { $0.stopAutoTap() }
     }
 
     // MARK: Tab management
@@ -840,6 +1463,8 @@ final class BrowserStore: ObservableObject {
     }
 
     func newTab(isPrivate: Bool = false, url: URL? = nil) {
+        if let active = activeTab { stopAutoTap(in: active) }
+        autoTapPlacing = false
         let tab = makeTab(isPrivate: isPrivate)
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             tabs.append(tab)
@@ -851,6 +1476,10 @@ final class BrowserStore: ObservableObject {
 
     func closeTab(_ tab: BrowserTab) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        // Invalidate auto-tap timers before the panes are dropped:
+        // a repeating timer must never outlive its tab.
+        stopAutoTap(in: tab)
+        autoTapPlacing = false
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             tabs.remove(at: index)
             if tabs.isEmpty {
@@ -869,6 +1498,8 @@ final class BrowserStore: ObservableObject {
 
     func selectTab(_ tab: BrowserTab) {
         guard activeTabID != tab.id else { return }
+        if let active = activeTab { stopAutoTap(in: active) }
+        autoTapPlacing = false
         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
             activeTabID = tab.id
             if focusedPaneID == nil || !tab.panes.contains(where: { $0.id == focusedPaneID }) {
@@ -919,6 +1550,13 @@ final class BrowserStore: ObservableObject {
         } else {
             staying = active.primary
         }
+        // The dragged pane was off-screen (its auto-tap already
+        // stopped on tab switch) and a displaced pane leaves the
+        // screen: neither may be tapping. The staying pane remains
+        // visible throughout, so its auto-tap may continue.
+        draggedPane.stopAutoTap()
+        displaced?.stopAutoTap()
+        autoTapPlacing = false
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             tabs.remove(at: draggedIndex)
             if let displaced = displaced {
@@ -944,7 +1582,10 @@ final class BrowserStore: ObservableObject {
         staying.setSplitLayout(true)
         active.objectWillChange.send()
         objectWillChange.send()
-        scheduleNormalize([draggedPane, staying])
+        // resizeOnly: if the staying pane was in pane-fullscreen
+        // (replacing the other half of an existing split), it must
+        // stay fullscreen in its new half.
+        scheduleNormalize([draggedPane, staying], mode: .resizeOnly)
     }
 
     func swapPanes() {
@@ -958,7 +1599,8 @@ final class BrowserStore: ObservableObject {
         }
         tab.objectWillChange.send()
         objectWillChange.send()
-        scheduleNormalize(tab.panes)
+        // resizeOnly: a pane-fullscreen video survives the swap.
+        scheduleNormalize(tab.panes, mode: .resizeOnly)
     }
 
     /// Close the split keeping `pane` full-screen; the other pane
@@ -969,6 +1611,10 @@ final class BrowserStore: ObservableObject {
               tab.panes.contains(where: { $0.id == pane.id }),
               let other = tab.panes.first(where: { $0.id != pane.id })
         else { return }
+        // The other pane moves into a background tab: stop its
+        // auto-tap (the kept pane stays visible and may continue).
+        other.stopAutoTap()
+        autoTapPlacing = false
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             tab.primary = pane
             tab.secondary = nil
@@ -994,10 +1640,14 @@ final class BrowserStore: ObservableObject {
 
     /// Geometry reconciliation after the split animation settles
     /// (plus once immediately, so the first frame is already sane).
-    private func scheduleNormalize(_ panes: [WebPane]) {
-        panes.forEach { $0.normalizeLayout() }
+    /// Split close uses .full (fake fullscreen must exit as the pane
+    /// goes full-screen); split start/swap use .resizeOnly so an
+    /// active pane-fullscreen is preserved.
+    private func scheduleNormalize(_ panes: [WebPane],
+                                   mode: WebPane.LayoutNormalizeMode = .full) {
+        panes.forEach { $0.normalizeLayout(mode: mode) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            panes.forEach { $0.normalizeLayout() }
+            panes.forEach { $0.normalizeLayout(mode: mode) }
         }
     }
 
@@ -1007,6 +1657,9 @@ final class BrowserStore: ObservableObject {
 
     func handleBackground() {
         backgroundedAt = Date()
+        // No tapping while the app is not on screen; the marker
+        // stays armed for a deliberate restart on return.
+        stopAllAutoTap()
     }
 
     /// Returning to the app: reconcile layout and gently recover
@@ -1016,10 +1669,10 @@ final class BrowserStore: ObservableObject {
         let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
         guard let tab = activeTab else { return }
-        if away > 2 {
+        if away > 2 || tab.panes.contains(where: { $0.needsReloadOnVisible }) {
             tab.panes.forEach { $0.recoverMediaAfterForeground() }
         } else {
-            tab.panes.forEach { $0.normalizeLayout() }
+            tab.panes.forEach { $0.normalizeLayout(mode: .resizeOnly) }
         }
     }
 

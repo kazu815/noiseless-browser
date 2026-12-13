@@ -34,8 +34,12 @@ struct ClassroomFrameView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            // Backgrounds: canvas, toolbar band, right sidebar, bottom strip.
-            rect(0, 0, refW, refH, canvasBG)
+            // Backgrounds: toolbar band, right sidebar, bottom strip.
+            // The canvas area (x 0-1137, y 86-799) must stay transparent:
+            // this frame is layered in front of the pasted image and the
+            // drawing, so an opaque full-screen rect here would paint
+            // over both. The three rects below plus the canvas itself
+            // (same 245 gray) cover the whole screen with no gap.
             rect(0, 0, refW, 86, barBG)                 // status + toolbar
             rect(1137, 86, 42, 713, barBG)              // right sidebar
             rect(0, 799, refW, 20, canvasBG)            // bottom strip

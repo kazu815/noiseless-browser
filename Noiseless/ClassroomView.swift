@@ -47,8 +47,11 @@ struct ClassroomView: View {
                     onLongPress: { showPicker = true }
                 )
                 .frame(width: 1137 * sx, height: 713 * sy)
-                .offset(x: 0, y: 86 * sy)
+                // Clip before offset: clipped() after offset() would clip
+                // to the un-shifted layout frame and cut off the bottom
+                // 86*sy of the canvas.
                 .clipped()
+                .offset(x: 0, y: 86 * sy)
 
                 // Vector frame, always frontmost over image/drawing.
                 ClassroomFrameView(size: geo.size)
@@ -186,6 +189,9 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
         imageView.contentMode = .scaleAspectFit
         addSubview(imageView)
         strokeView.backgroundColor = .clear
+        // Explicitly non-opaque: this overlay sits above the pasted
+        // image and must only paint the strokes themselves.
+        strokeView.isOpaque = false
         strokeView.isUserInteractionEnabled = false
         addSubview(strokeView)
 

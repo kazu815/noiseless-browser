@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 import WebKit
 import Combine
 import UIKit
@@ -113,6 +114,11 @@ struct MainBrowserView: View {
                 content
                 toolbar
             }
+            // Auto-tap control bar: overlays the content (never resizes
+            // the web view, so the marker fraction stays put) and is
+            // always reachable while armed / running / placing — the
+            // stop button is never buried in a menu.
+            autoTapBarOverlay
             // Drag-split drop preview: both halves outlined, the half
             // under the finger highlighted with the dragged tab's name.
             if let dragged = draggedTab {
@@ -159,6 +165,10 @@ struct MainBrowserView: View {
             }
         }
         .coordinateSpace(name: "browserRoot")
+        .animation(.spring(response: 0.36, dampingFraction: 0.86),
+                   value: store.autoTapPlacing)
+        .animation(.spring(response: 0.36, dampingFraction: 0.86),
+                   value: autoTapTargetPanes.map { $0.id })
         .statusBarHidden(showClassroom)
         .preferredColorScheme(theme.isDark ? .dark : .light)
         .sheet(item: $sheet) { kind in
@@ -204,7 +214,62 @@ struct MainBrowserView: View {
         }
         .onChange(of: store.focusedPaneID) { _ in syncAddress() }
         .onChange(of: store.activeTabID) { _ in syncAddress() }
+        .onChange(of: showClassroom) { shown in
+            // The ClassRoom overlay covers the stop button: never
+            // keep tapping underneath it.
+            if shown { store.stopAllAutoTap() }
+        }
+        .onChange(of: addressFocused) { focused in
+            // The keyboard would cover the stop bar.
+            if focused {
+                store.cancelAutoTapPlacement()
+                store.activeTab?.panes.forEach { $0.stopAutoTap() }
+            }
+        }
         .onAppear { syncAddress() }
+    }
+
+    /// Panes the auto-tap bars control: every pane with a target,
+    /// in split order. When both halves have targets, both bars
+    /// show (stacked) so either running tap can be stopped without
+    /// first tapping into the other pane or opening the menu.
+    private var autoTapTargetPanes: [WebPane] {
+        tab.panes.filter { $0.autoTapPoint != nil && !$0.isStartPage }
+    }
+
+    @ViewBuilder
+    private var autoTapBarOverlay: some View {
+        if store.autoTapPlacing {
+            VStack {
+                Spacer()
+                AutoTapPlacingBar(theme: theme, isSplit: tab.isSplit) {
+                    store.cancelAutoTapPlacement()
+                }
+                .frame(maxWidth: 560)
+                .padding(.leading, 12)
+                .padding(.trailing, isPad && store.classroomButtonEnabled ? 86 : 12)
+                .padding(.bottom, 62)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if !autoTapTargetPanes.isEmpty {
+            VStack(spacing: 8) {
+                Spacer()
+                ForEach(autoTapTargetPanes) { target in
+                    AutoTapBarView(
+                        pane: target,
+                        theme: theme,
+                        paneLabel: tab.isSplit
+                            ? (tab.primary.id == target.id ? "上" : "下") : nil,
+                        onPlace: { store.beginAutoTapPlacement() }
+                    )
+                    .frame(maxWidth: 560)
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, isPad && store.classroomButtonEnabled ? 86 : 12)
+            .padding(.bottom, 62)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
     }
 
     private func dropPreview(dragged: BrowserTab) -> some View {
@@ -420,7 +485,8 @@ struct MainBrowserView: View {
             store: store,
             tab: tab,
             focusedPaneID: store.focusedPaneID,
-            theme: theme
+            theme: theme,
+            autoTapPlacing: store.autoTapPlacing
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
@@ -448,9 +514,10 @@ struct MainBrowserView: View {
                 store.focusedPane?.webView.goForward()
             }
             Spacer()
-            // No split button: split is created by long-press-dragging
-            // an inactive tab onto the top/bottom half of the content,
-            // and closed from the menu / tab context menu / divider
+            // No toolbar split button: split is created by
+            // long-press-dragging an inactive tab onto the top/bottom
+            // half of the content, and closed from the divider's
+            // centred button / menu / tab context menu / divider
             // double-tap (keeping the focused pane, other pane moves
             // next to this tab in the tab bar).
             if let pane = store.focusedPane {
@@ -498,7 +565,8 @@ struct MainBrowserView: View {
     private func sheetView(_ kind: SheetKind) -> some View {
         switch kind {
         case .menu:
-            MenuSheet(openSheet: { sheet = $0 })
+            MenuSheet(openSheet: { sheet = $0 },
+                      onAutoTapPlace: { store.beginAutoTapPlacement() })
         case .settings:
             SettingsSheet()
         case .history:
@@ -534,6 +602,172 @@ struct ClassroomButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.88 : 1)
             .opacity(configuration.isPressed ? 0.65 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Auto-tap (連打) control bar
+
+/// Log-scale interval slider: 50ms...1000ms, with most of the travel
+/// in the useful 50-250ms range. Shared by the control bar and menu.
+struct AutoTapIntervalSlider: View {
+    @EnvironmentObject var store: BrowserStore
+
+    var body: some View {
+        Slider(value: Binding(
+            get: { log(store.autoTapIntervalMs / 50.0) / log(20.0) },
+            set: { store.setAutoTapInterval(50.0 * pow(20.0, $0)) }
+        ), in: 0...1)
+        .tint(store.theme.accent)
+        .accessibilityLabel("連打の間隔")
+        .accessibilityValue("\(Int(store.autoTapIntervalMs))ミリ秒")
+    }
+}
+
+/// Always-visible auto-tap controls while a target is set. Observes
+/// its pane directly so start/stop state updates even when the pane
+/// is the unfocused half of a split.
+struct AutoTapBarView: View {
+    @EnvironmentObject var store: BrowserStore
+    @ObservedObject var pane: WebPane
+    let theme: ThemePreset
+    /// "上" / "下" in split view, nil otherwise.
+    let paneLabel: String?
+    var onPlace: () -> Void
+
+    private var running: Bool { pane.autoTapPhase == .running }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                if running {
+                    pane.stopAutoTap()
+                } else {
+                    pane.startAutoTap()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: running ? "stop.fill" : "play.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(running ? "停止" : "開始")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundColor(theme.onAccent)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
+                .background(theme.accent)
+                .clipShape(Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel(running ? "連打を停止" : "連打を開始")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(statusText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.text)
+                    .lineLimit(1)
+                Text("\(Int(store.autoTapIntervalMs))ms")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundColor(theme.muted)
+            }
+            .frame(minWidth: 52, alignment: .leading)
+
+            AutoTapIntervalSlider()
+
+            Button {
+                onPlace()
+            } label: {
+                Image(systemName: "scope")
+                    .font(.system(size: 16))
+                    .foregroundColor(theme.text)
+                    .frame(width: 34, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel("連打の位置を変更")
+
+            Button {
+                pane.disableAutoTap()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.muted)
+                    .frame(width: 30, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel("連打を解除")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(theme.surface.opacity(0.97))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(running ? theme.accent.opacity(0.65) : theme.surfaceAlt,
+                        lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+        .animation(.easeInOut(duration: 0.2), value: running)
+    }
+
+    private var statusText: String {
+        let base = running ? "連打中" : "待機中"
+        if let paneLabel = paneLabel {
+            return "\(base)（\(paneLabel)）"
+        }
+        return base
+    }
+}
+
+/// Shown while choosing the auto-tap target; the tap itself is
+/// captured by the pane container so it never reaches the page.
+struct AutoTapPlacingBar: View {
+    let theme: ThemePreset
+    let isSplit: Bool
+    var onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "scope")
+                .font(.system(size: 18))
+                .foregroundColor(theme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("連打する場所をタップ")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(theme.text)
+                Text(isSplit
+                     ? "上・下どちらの画面でも指定できます"
+                     : "タップした場所にマーカーを置きます")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+            }
+            Spacer()
+            Button {
+                onCancel()
+            } label: {
+                Text("キャンセル")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.text)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(theme.surfaceAlt)
+                    .clipShape(Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(PressableButtonStyle())
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(theme.surface.opacity(0.97))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(theme.accent.opacity(0.65), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
     }
 }
 
@@ -717,21 +951,52 @@ struct BrowserContainerRepresentable: UIViewControllerRepresentable {
     let tab: BrowserTab
     let focusedPaneID: UUID?
     let theme: ThemePreset
+    let autoTapPlacing: Bool
 
     func makeUIViewController(context: Context) -> BrowserContainerViewController {
         BrowserContainerViewController()
     }
 
     func updateUIViewController(_ vc: BrowserContainerViewController, context: Context) {
-        vc.configure(store: store, tab: tab, focusedPaneID: focusedPaneID, theme: theme)
+        vc.configure(store: store, tab: tab, focusedPaneID: focusedPaneID,
+                     theme: theme, autoTapPlacing: autoTapPlacing)
     }
 }
 
-/// Thin split divider with VoiceOver adjust support.
-final class DividerView: UIView {
+/// Grip line behind the close button; the VoiceOver-adjustable
+/// element for the split ratio (the button is its own element).
+final class DividerHandleView: UIView {
     var onAdjust: ((Double) -> Void)?
     override func accessibilityIncrement() { onAdjust?(0.05) }
     override func accessibilityDecrement() { onAdjust?(-0.05) }
+}
+
+/// Thin (16pt) split divider bar carrying a centred close button.
+/// The button's hit area extends 12pt above/below the bar so it is
+/// tappable despite the thin bar; touches starting on the button
+/// never start the divider pan (the container's gesture delegate
+/// rejects them), which was the old bug where dragging swallowed
+/// the button tap.
+final class DividerView: UIView {
+    let splitCloseButton = UIButton(type: .system)
+
+    /// Button frame expanded to a ~40pt tall touch target, in
+    /// divider coordinates.
+    var splitCloseHitFrame: CGRect {
+        splitCloseButton.frame.insetBy(dx: -6, dy: -12)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        // Points just outside the 16pt bar (over the panes) still
+        // reach the button; everywhere else behaves normally so
+        // pane touches and divider dragging are unaffected.
+        if !isHidden, alpha > 0.05, !splitCloseButton.isHidden,
+           bounds.width > 0, splitCloseButton.frame.width > 0,
+           splitCloseHitFrame.contains(point) {
+            return splitCloseButton
+        }
+        return super.hitTest(point, with: event)
+    }
 }
 
 final class BrowserContainerViewController: UIViewController, UIGestureRecognizerDelegate {
@@ -741,6 +1006,11 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         let container = UIView()
         var startHosting: UIHostingController<AnyView>?
         let errorLabel = UILabel()
+        /// Auto-tap target marker (non-interactive, drawn over the page).
+        let markerView = AutoTapMarkerView()
+        /// Full-pane capture layer shown only while choosing the
+        /// auto-tap target, so the placement tap never reaches the page.
+        let placementView = UIView()
         var cancellable: AnyCancellable?
         init(pane: WebPane) { self.pane = pane }
     }
@@ -749,15 +1019,17 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
     private var browserTab: BrowserTab?
     private var focusedPaneID: UUID?
     private var theme: ThemePreset?
+    private var autoTapPlacing = false
     private var hosts: [UUID: Host] = [:]
     private var ratio: Double = 0.45
     private var dragging = false
 
-    // Thin divider: just a centred handle, no buttons/label. Split
-    // close lives in the menu / tab context menu, and double-tapping
-    // the divider closes keeping the focused pane.
+    // Thin divider bar (16pt) with a centred close button over a
+    // wider grip line. Closing keeps the focused pane full-screen
+    // and moves the other pane to the adjacent tab (animated, no
+    // reload); double-tapping the bar and the menu do the same.
     private let divider = DividerView()
-    private let handle = UIView()
+    private let handle = DividerHandleView()
     private let dividerHeight: CGFloat = 16
 
     // Split open/close/swap animation bookkeeping. The same
@@ -774,11 +1046,36 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         super.viewDidLoad()
         divider.addSubview(handle)
         handle.layer.cornerRadius = 2
-        divider.isAccessibilityElement = true
-        divider.accessibilityLabel = "分割バー"
-        divider.accessibilityHint = "ドラッグで比率調整、ダブルタップで分割解除"
-        divider.accessibilityTraits = .adjustable
-        divider.onAdjust = { [weak self] delta in self?.adjustRatio(by: delta) }
+        handle.isUserInteractionEnabled = false
+        handle.isAccessibilityElement = true
+        handle.accessibilityLabel = "分割バー"
+        handle.accessibilityHint = "ドラッグで比率調整、ダブルタップで分割解除"
+        handle.accessibilityTraits = .adjustable
+        handle.onAdjust = { [weak self] delta in self?.adjustRatio(by: delta) }
+        // Centred close button. Its touches must not start the
+        // divider pan (see gestureRecognizer(_:shouldReceive:)).
+        let closeButton = divider.splitCloseButton
+        var closeConfig = UIButton.Configuration.plain()
+        closeConfig.title = "解除"
+        closeConfig.image = UIImage(
+            systemName: "xmark",
+            withConfiguration: UIImage.SymbolConfiguration(
+                pointSize: 9, weight: .semibold))
+        closeConfig.imagePadding = 4
+        closeConfig.contentInsets = NSDirectionalEdgeInsets(
+            top: 0, leading: 8, bottom: 0, trailing: 8)
+        closeConfig.background.cornerRadius = 7
+        closeConfig.titleTextAttributesTransformer =
+            UIConfigurationTextAttributesTransformer { incoming in
+                var outgoing = incoming
+                outgoing.font = .systemFont(ofSize: 10, weight: .semibold)
+                return outgoing
+            }
+        closeButton.configuration = closeConfig
+        closeButton.accessibilityLabel = "分割を解除（選択中の画面を残す）"
+        closeButton.addTarget(self, action: #selector(closeSplitButtonTapped),
+                              for: .touchUpInside)
+        divider.addSubview(closeButton)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(dividerPanned(_:)))
         pan.delegate = self
         pan.cancelsTouchesInView = false
@@ -796,13 +1093,28 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         tab.splitRatio = ratio
         view.setNeedsLayout()
         view.layoutIfNeeded()
+        settlePaneGeometry(mode: .resizeOnly)
     }
 
-    func configure(store: BrowserStore, tab: BrowserTab, focusedPaneID: UUID?, theme: ThemePreset) {
+    /// After a pane-size change settles (divider drag end, ratio
+    /// adjust, rotation, split animation): hand each pane its final
+    /// size (small-pane zoom/video fit) and reconcile layout.
+    /// resizeOnly preserves pane-fullscreen; .full is only for
+    /// leaving split view.
+    private func settlePaneGeometry(mode: WebPane.LayoutNormalizeMode) {
+        for host in hosts.values {
+            host.pane.paneGeometryDidSettle(size: host.container.bounds.size)
+            host.pane.normalizeLayout(mode: mode)
+        }
+    }
+
+    func configure(store: BrowserStore, tab: BrowserTab, focusedPaneID: UUID?,
+                   theme: ThemePreset, autoTapPlacing: Bool) {
         self.store = store
         self.browserTab = tab
         self.focusedPaneID = focusedPaneID
         self.theme = theme
+        self.autoTapPlacing = autoTapPlacing
         if !dragging {
             ratio = min(max(tab.splitRatio, 0.15), 0.85)
         }
@@ -879,6 +1191,16 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         host.errorLabel.isHidden = true
         host.container.addSubview(host.errorLabel)
 
+        host.placementView.isHidden = true
+        host.placementView.layer.borderWidth = 1.5
+        let placementTap = UITapGestureRecognizer(
+            target: self, action: #selector(autoTapPlacementTapped(_:)))
+        host.placementView.addGestureRecognizer(placementTap)
+        host.container.addSubview(host.placementView)
+
+        host.markerView.isHidden = true
+        host.container.addSubview(host.markerView)
+
         view.insertSubview(host.container, belowSubview: divider)
         host.cancellable = pane.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -909,6 +1231,22 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         } else {
             host.startHosting?.view.isHidden = true
         }
+        // Auto-tap placement capture + target marker, above the page
+        // (and the start page) but below the error banner.
+        host.placementView.isHidden = !(autoTapPlacing && !pane.isStartPage)
+        let showMarker = pane.autoTapPoint != nil && !pane.isStartPage
+        host.markerView.isHidden = !showMarker
+        host.markerView.setRunning(showMarker && pane.autoTapPhase == .running)
+        if let theme = theme {
+            let accent = UIColor(theme.accent)
+            host.placementView.backgroundColor = accent.withAlphaComponent(0.07)
+            host.placementView.layer.borderColor =
+                accent.withAlphaComponent(0.45).cgColor
+            host.markerView.accentColor = accent
+        }
+        host.container.bringSubviewToFront(host.placementView)
+        host.container.bringSubviewToFront(host.markerView)
+        layoutAutoTapMarker(host: host)
         // Error banner
         if let message = pane.errorMessage, !pane.isStartPage {
             host.errorLabel.text = "  \(message)  "
@@ -936,6 +1274,13 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         handle.backgroundColor = dragging
             ? UIColor(theme.accent)
             : UIColor(theme.muted).withAlphaComponent(0.6)
+        let closeButton = divider.splitCloseButton
+        closeButton.tintColor = UIColor(theme.text)
+        if var config = closeButton.configuration {
+            config.baseForegroundColor = UIColor(theme.text)
+            config.background.backgroundColor = UIColor(theme.surfaceAlt)
+            closeButton.configuration = config
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -958,9 +1303,19 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             targets[secondary.id] = CGRect(
                 x: 0, y: topHeight + dividerHeight,
                 width: bounds.width, height: available - topHeight)
-            divider.accessibilityValue = "\(Int(clamped * 100))パーセント"
+            handle.accessibilityValue = "\(Int(clamped * 100))パーセント"
         } else {
             targets[tab.primary.id] = bounds
+        }
+
+        // Tell each pane its real size so a short pane fits its
+        // video live while the divider moves (style-only, no
+        // reload) and resize nudges are throttled during the drag.
+        for (id, host) in hosts {
+            if let target = targets[id] {
+                host.pane.paneFrameDidChange(size: target.size,
+                                             dividerDragging: dragging)
+            }
         }
 
         if pendingAnimation, !animatingLayout {
@@ -996,6 +1351,11 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
                 view.bringSubviewToFront(divider)
             }
             let panesToNormalize = tab.panes
+            // Leaving split: full reset (fake fullscreen exits).
+            // Entering/swapping split: resizeOnly, so a video in
+            // pane-fullscreen stays fullscreen in its new half.
+            let normalizeMode: WebPane.LayoutNormalizeMode =
+                tab.secondary == nil ? .full : .resizeOnly
             UIView.animate(withDuration: 0.42, delay: 0,
                            usingSpringWithDamping: 0.88,
                            initialSpringVelocity: 0.4,
@@ -1024,7 +1384,13 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
                 // Final geometry reconciliation once frames settle:
                 // transforms/insets/zoom reset + JS resize, so the
                 // page and its touch targets match the pane exactly.
-                panesToNormalize.forEach { $0.normalizeLayout() }
+                for pane in panesToNormalize {
+                    if let host = strongSelf.hosts[pane.id] {
+                        pane.paneGeometryDidSettle(
+                            size: host.container.bounds.size)
+                    }
+                    pane.normalizeLayout(mode: normalizeMode)
+                }
                 strongSelf.view.setNeedsLayout()
             })
         } else if !animatingLayout {
@@ -1042,14 +1408,21 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         lastPaneOrder = tab.panes.map { $0.id }
         lastFrames = targets
 
-        // Divider internals: handle centred, wider + accent while
-        // dragging for a clear grip affordance.
+        // Divider internals: grip line wider than the centred close
+        // button so its ends show on both sides; wider + accent
+        // while dragging for a clear grip affordance.
         let dh = divider.bounds.height > 0 ? divider.bounds.height : dividerHeight
-        let handleWidth: CGFloat = dragging ? 64 : 48
+        let handleWidth: CGFloat = dragging ? 144 : 128
         handle.frame = CGRect(
             x: (divider.bounds.width - handleWidth) / 2,
             y: (dh - 4) / 2, width: handleWidth, height: 4)
         handle.layer.cornerRadius = 2
+        let closeButtonWidth: CGFloat = 76
+        let closeButtonHeight: CGFloat = max(dh - 2, 10)
+        divider.splitCloseButton.frame = CGRect(
+            x: (divider.bounds.width - closeButtonWidth) / 2,
+            y: (dh - closeButtonHeight) / 2,
+            width: closeButtonWidth, height: closeButtonHeight)
 
         // Pin each WKWebView exactly to its container with identity
         // transform and zero bounds origin. Relying on autoresizing
@@ -1088,6 +1461,25 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             host.errorLabel.layer.cornerRadius = 10
             host.errorLabel.clipsToBounds = true
         }
+
+        // Auto-tap layers track the pane frame exactly, including
+        // mid divider-drag and split animations, because the target
+        // is a fraction of the pane bounds.
+        for host in hosts.values {
+            host.placementView.frame = host.container.bounds
+            layoutAutoTapMarker(host: host)
+        }
+    }
+
+    private func layoutAutoTapMarker(host: Host) {
+        guard let point = host.pane.autoTapPoint else { return }
+        let bounds = host.container.bounds
+        let size: CGFloat = 46
+        host.markerView.frame = CGRect(
+            x: point.x * bounds.width - size / 2,
+            y: point.y * bounds.height - size / 2,
+            width: size, height: size
+        )
     }
 
     override func viewWillTransition(to size: CGSize,
@@ -1095,9 +1487,12 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         super.viewWillTransition(to: size, with: coordinator)
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             // Rotation / window resize: reconcile geometry + page
-            // layout for the new size (same drift class as unsplit).
-            self?.browserTab?.panes.forEach { $0.normalizeLayout() }
-            self?.view.setNeedsLayout()
+            // layout for the new size. resizeOnly so a video in
+            // pane-fullscreen refits instead of exiting fullscreen.
+            guard let strongSelf = self else { return }
+            strongSelf.view.setNeedsLayout()
+            strongSelf.view.layoutIfNeeded()
+            strongSelf.settlePaneGeometry(mode: .resizeOnly)
         }
     }
 
@@ -1129,7 +1524,9 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
                 self.view.layoutIfNeeded()
             }
             // Let pages recompute layout for the final pane sizes.
-            tab.panes.forEach { $0.normalizeLayout() }
+            // resizeOnly: a full normalize here exited pane-
+            // fullscreen (layoutReset) and clipped the video.
+            settlePaneGeometry(mode: .resizeOnly)
         default:
             break
         }
@@ -1140,6 +1537,26 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         store?.closeSplitKeepingFocused()
     }
 
+    /// Centred divider button: same close as menu/double-tap —
+    /// focused pane goes full-screen, the other pane moves to the
+    /// adjacent tab, animated with no reload.
+    @objc private func closeSplitButtonTapped() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        store?.closeSplitKeepingFocused()
+    }
+
+    /// Touches starting on the close button (including its expanded
+    /// hit area over the panes) must never start the divider pan or
+    /// double-tap: that competition is what swallowed the button
+    /// tap in the previous version. Dragging works from everywhere
+    /// else on the bar.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer.view === divider else { return true }
+        let location = touch.location(in: divider)
+        return !divider.splitCloseHitFrame.contains(location)
+    }
+
     @objc private func paneTapped(_ gesture: UITapGestureRecognizer) {
         guard let container = gesture.view,
               let id = hosts.first(where: { $0.value.container === container })?.key else { return }
@@ -1148,9 +1565,113 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         }
     }
 
+    @objc private func autoTapPlacementTapped(_ gesture: UITapGestureRecognizer) {
+        guard let placementView = gesture.view,
+              let host = hosts.values.first(where: { $0.placementView === placementView })
+        else { return }
+        let bounds = host.container.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let location = gesture.location(in: host.container)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        store?.completeAutoTapPlacement(
+            pane: host.pane,
+            normalized: CGPoint(x: location.x / bounds.width,
+                                y: location.y / bounds.height)
+        )
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
+    }
+}
+
+/// Auto-tap target marker: a thin accent ring with cross ticks and a
+/// centre dot, drawn in the theme accent only. While tapping, a soft
+/// ring pulses outward. Never intercepts touches.
+final class AutoTapMarkerView: UIView {
+    var accentColor: UIColor = .systemGreen {
+        didSet {
+            guard accentColor != oldValue else { return }
+            pulseLayer.strokeColor = accentColor.cgColor
+            setNeedsDisplay()
+        }
+    }
+    private let pulseLayer = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        commonInit()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        pulseLayer.fillColor = UIColor.clear.cgColor
+        pulseLayer.strokeColor = accentColor.cgColor
+        pulseLayer.lineWidth = 2
+        pulseLayer.opacity = 0
+        layer.addSublayer(pulseLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        pulseLayer.frame = bounds
+        pulseLayer.path = UIBezierPath(
+            ovalIn: bounds.insetBy(dx: 7, dy: 7)).cgPath
+    }
+
+    override func draw(_ rect: CGRect) {
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let ringRect = CGRect(x: center.x - 14, y: center.y - 14,
+                              width: 28, height: 28)
+        accentColor.withAlphaComponent(0.14).setFill()
+        UIBezierPath(ovalIn: ringRect).fill()
+        accentColor.setStroke()
+        let ring = UIBezierPath(ovalIn: ringRect)
+        ring.lineWidth = 2
+        ring.stroke()
+        let ticks = UIBezierPath()
+        ticks.lineWidth = 2
+        ticks.lineCapStyle = .round
+        ticks.move(to: CGPoint(x: center.x, y: center.y - 20))
+        ticks.addLine(to: CGPoint(x: center.x, y: center.y - 16))
+        ticks.move(to: CGPoint(x: center.x, y: center.y + 16))
+        ticks.addLine(to: CGPoint(x: center.x, y: center.y + 20))
+        ticks.move(to: CGPoint(x: center.x - 20, y: center.y))
+        ticks.addLine(to: CGPoint(x: center.x - 16, y: center.y))
+        ticks.move(to: CGPoint(x: center.x + 16, y: center.y))
+        ticks.addLine(to: CGPoint(x: center.x + 20, y: center.y))
+        ticks.stroke()
+        accentColor.setFill()
+        UIBezierPath(ovalIn: CGRect(x: center.x - 3, y: center.y - 3,
+                                    width: 6, height: 6)).fill()
+    }
+
+    func setRunning(_ running: Bool) {
+        if running {
+            guard pulseLayer.animation(forKey: "pulse") == nil else { return }
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 0.62
+            scale.toValue = 1.12
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.85
+            fade.toValue = 0
+            let group = CAAnimationGroup()
+            group.animations = [scale, fade]
+            group.duration = 0.95
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            pulseLayer.add(group, forKey: "pulse")
+        } else {
+            pulseLayer.removeAnimation(forKey: "pulse")
+        }
     }
 }
 
@@ -1230,7 +1751,7 @@ struct StartPageView: View {
                     }
                 }
 
-                Text("2分割: 開いていないタブを長押しして、画面の上半分／下半分へドラッグ")
+                Text("2分割: 開いていないタブを長押しして画面の上半分／下半分へドラッグ。解除は中央バーの「解除」ボタン")
                     .font(.system(size: 12))
                     .foregroundColor(store.theme.muted)
             }
