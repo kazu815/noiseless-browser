@@ -413,6 +413,7 @@ struct BrowserContainerRepresentable: UIViewControllerRepresentable {
 }
 
 final class BrowserContainerViewController: UIViewController, UIGestureRecognizerDelegate {
+    @MainActor
     private final class Host {
         let pane: WebPane
         let container = UIView()
@@ -500,9 +501,6 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         tap.cancelsTouchesInView = false
         tap.delegate = self
         host.container.addGestureRecognizer(tap)
-        host.container.tag = 0
-        objc_setAssociatedObject(host.container, &Self.paneIDKey,
-                                 pane.id.uuidString, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
         host.errorLabel.numberOfLines = 2
         host.errorLabel.font = .systemFont(ofSize: 13)
@@ -519,8 +517,6 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             }
         return host
     }
-
-    private static var paneIDKey: UInt8 = 0
 
     private func refresh(host: Host) {
         let pane = host.pane
@@ -646,8 +642,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
 
     @objc private func paneTapped(_ gesture: UITapGestureRecognizer) {
         guard let container = gesture.view,
-              let idString = objc_getAssociatedObject(container, &Self.paneIDKey) as? String,
-              let id = UUID(uuidString: idString) else { return }
+              let id = hosts.first(where: { $0.value.container === container })?.key else { return }
         if store?.focusedPaneID != id {
             store?.focusedPaneID = id
         }
