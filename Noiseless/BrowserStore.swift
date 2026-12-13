@@ -443,9 +443,11 @@ final class WebPane: NSObject, ObservableObject, Identifiable {
                   s.id = 'noiseless-pane-fit';
                   (document.head || document.documentElement).appendChild(s);
                 }
+                // Player container only. Forcing max-height /
+                // object-fit on the <video> itself (build-20)
+                // desynced YouTube's click layers from the
+                // picture; the player cap alone shrinks it.
                 s.textContent =
-                  'video{max-height:100vh!important;max-height:100dvh!important;' +
-                  'max-width:100%!important;object-fit:contain!important}' +
                   '.html5-video-player,#movie_player,.player-container' +
                   '{max-height:100vh!important;max-height:100dvh!important}';
               } catch(e) {}

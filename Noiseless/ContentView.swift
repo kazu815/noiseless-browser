@@ -251,6 +251,7 @@ struct MainBrowserView: View {
                 .padding(.bottom, 62)
             }
             .transition(.move(edge: .bottom).combined(with: .opacity))
+            .allowsHitTesting(true)
         } else if !autoTapTargetPanes.isEmpty {
             VStack(spacing: 8) {
                 Spacer()
@@ -977,13 +978,30 @@ final class DividerHandleView: UIView {
 /// never start the divider pan (the container's gesture delegate
 /// rejects them), which was the old bug where dragging swallowed
 /// the button tap.
+/// Close button whose touch-up-inside area matches its expanded
+/// hit area. Plain UIButton judged "inside" by its 14pt-tall
+/// bounds, so taps routed here by DividerView.hitTest still
+/// counted as touchUpOutside and the button never fired.
+final class SplitCloseButton: UIButton {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -8, dy: -16).contains(point)
+    }
+}
+
 final class DividerView: UIView {
-    let splitCloseButton = UIButton(type: .system)
+    let splitCloseButton = SplitCloseButton(type: .system)
+
+    /// The 16pt bar is too thin to grab reliably; accept touches
+    /// in a 44pt-tall band centred on the bar (button area is
+    /// routed to the button by hitTest below).
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: 0, dy: -14).contains(point)
+    }
 
     /// Button frame expanded to a ~40pt tall touch target, in
     /// divider coordinates.
     var splitCloseHitFrame: CGRect {
-        splitCloseButton.frame.insetBy(dx: -6, dy: -12)
+        splitCloseButton.frame.insetBy(dx: -8, dy: -16)
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -1137,6 +1155,7 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             host.startHosting?.view.removeFromSuperview()
             host.startHosting?.removeFromParent()
             hosts[id] = nil
+            host.container.isUserInteractionEnabled = false
             if pendingAnimation {
                 // The departing pane now lives in the adjacent tab;
                 // fade its old container out over the expanding pane.
@@ -1162,9 +1181,14 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
         }
         if tab.secondary != nil {
             divider.isHidden = false
+            divider.alpha = 1
             view.bringSubviewToFront(divider)
-        } else if !pendingAnimation {
+        } else {
+            // Hide now, not in the animation completion: an
+            // interrupted animation left the bar floating over
+            // the unsplit page (build-20 screenshot).
             divider.isHidden = true
+            divider.alpha = 1
         }
         applyTheme()
         for host in hosts.values { refresh(host: host) }
@@ -1417,10 +1441,13 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
             x: (divider.bounds.width - handleWidth) / 2,
             y: (dh - 4) / 2, width: handleWidth, height: 4)
         handle.layer.cornerRadius = 2
+        // Close button at the right end so the centred grip is
+        // free to drag (build-20 centred button blocked ratio
+        // dragging and its dead zone swallowed the grip).
         let closeButtonWidth: CGFloat = 76
-        let closeButtonHeight: CGFloat = max(dh - 2, 10)
+        let closeButtonHeight: CGFloat = 24
         divider.splitCloseButton.frame = CGRect(
-            x: (divider.bounds.width - closeButtonWidth) / 2,
+            x: divider.bounds.width - closeButtonWidth - 10,
             y: (dh - closeButtonHeight) / 2,
             width: closeButtonWidth, height: closeButtonHeight)
 
@@ -1559,7 +1586,8 @@ final class BrowserContainerViewController: UIViewController, UIGestureRecognize
 
     @objc private func paneTapped(_ gesture: UITapGestureRecognizer) {
         guard let container = gesture.view,
-              let id = hosts.first(where: { $0.value.container === container })?.key else { return }
+              let id = hosts.first(where: { $0.value.container === container })?.key,
+              browserTab?.panes.contains(where: { $0.id == id }) == true else { return }
         if store?.focusedPaneID != id {
             store?.focusedPaneID = id
         }

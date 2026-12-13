@@ -108,9 +108,14 @@ enum Scripts {
       // are removed and the hijacked click swallowed, so it cannot
       // navigate this pane to the ad. The user's next tap then lands
       // on the real control underneath.
+      var isYouTube = /(^|\.)youtube\.com$/.test(location.hostname);
       ['click', 'auxclick'].forEach(function(type) {
         document.addEventListener(type, function(e) {
           try {
+            // Never intercept clicks on YouTube: the player surface
+            // itself (video/img) matches the transparent-catcher
+            // shape and was being deleted (build-20 regression).
+            if (isYouTube) return;
             var vw = window.innerWidth, vh = window.innerHeight;
             var node = e.target;
             for (var d = 0; d < 4 && node && node !== document.body; d++) {
@@ -321,12 +326,11 @@ enum Scripts {
           }
           if (captionOffTries >= 6) return;
           if (!captionsAreOn(player, video)) return;
-          var btn = captionButton(player);
+          // No programmatic CC-button click: on mobile builds it
+          // opens the settings menu over the player and steals
+          // taps. The CSS gate + textTracks disabling above are
+          // enough to keep captions invisible.
           captionOffTries++;
-          if (btn) {
-            captionProgrammaticAt = Date.now();
-            try { btn.click(); } catch(e) {}
-          }
         } catch(e) {}
       }
       // Manual toggle detection: a real tap on the CC button (or a
@@ -435,25 +439,27 @@ enum Scripts {
         } catch(e) {}
       }
       function adIsShowing(player) {
+        // Strict: only the player's own ad state classes. The old
+        // build-20 version also treated the mere EXISTENCE of ad
+        // overlay/skip nodes anywhere in the document as "ad
+        // showing"; those nodes linger hidden after an ad (or from
+        // a previous SPA player), so the main video was blacked
+        // out (opacity 0), muted and seeked to the end forever.
         try {
           if (!player) return false;
-          if (player.classList.contains('ad-showing') ||
-              player.classList.contains('ad-interrupting')) return true;
-          if (document.querySelector(
-            '.ytp-ad-player-overlay, .ytp-ad-player-overlay-instream-info,' +
-            '.ytp-ad-duration-remaining, .ytp-ad-badge, .ytp-ad-preview-container,' +
-            '.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern')) {
-            return true;
-          }
-          var ads = player.querySelector('.video-ads');
-          if (ads && ads.children.length > 0 &&
-              ads.querySelector('.ytp-ad-module, .ytp-ad-player-overlay')) return true;
-          var module = player.querySelector('.ytp-ad-module');
-          if (module && module.children.length > 0 &&
-              module.querySelector('.ytp-ad-text, .ytp-ad-skip-button,' +
-                '.ytp-skip-ad-button, .ytp-ad-preview-text')) return true;
+          return player.classList.contains('ad-showing') ||
+                 player.classList.contains('ad-interrupting');
         } catch(e) {}
         return false;
+      }
+      function restoreVideo(video) {
+        hiding = false;
+        if (hiddenVideo) hiddenVideo.style.removeProperty('opacity');
+        hiddenVideo = null;
+        if (video) {
+          video.style.removeProperty('opacity');
+          if (wasMuted !== null) { video.muted = wasMuted; wasMuted = null; }
+        }
       }
       function check() {
         try {
@@ -464,7 +470,7 @@ enum Scripts {
           }
           var player = document.querySelector('.html5-video-player');
           var video = document.querySelector('video');
-          if (!player || !video) return;
+          if (!player || !video) { if (hiding) restoreVideo(video); return; }
           var adShowing = adIsShowing(player);
           if (!adShowing && Date.now() - lastCaptionScan > 500) {
             lastCaptionScan = Date.now();
@@ -474,6 +480,18 @@ enum Scripts {
           if (skip) clickSkip(skip);
           var close = document.querySelector('.ytp-ad-overlay-close-button');
           if (close && isUsable(close)) { try { close.click(); } catch(e) {} }
+          // Failsafe: never black out / mute / fast-forward for
+          // more than 40s continuously. If detection is stuck on,
+          // restore picture, sound and speed and stand down.
+          if (adShowing && adSince && Date.now() - adSince > 40000) {
+            restoreVideo(video);
+            player.style.removeProperty('background');
+            var wantRate = parseFloat((document.documentElement.dataset || {}).noiselessRate || '1');
+            try { video.playbackRate = (isFinite(wantRate) && wantRate > 0) ? wantRate : 1; } catch(e) {}
+            adSince = Date.now(); // re-arm; next burst needs a fresh ad state
+            counted = false;
+            return;
+          }
           if (adShowing) {
             if (!adSince) adSince = Date.now();
             if (wasMuted === null) { wasMuted = video.muted; }
@@ -504,13 +522,8 @@ enum Scripts {
             if (!counted) { counted = true; report(); }
           } else {
             adSince = 0;
-            if (hiding) {
-              hiding = false;
-              if (hiddenVideo) hiddenVideo.style.removeProperty('opacity');
-              hiddenVideo = null;
-              video.style.removeProperty('opacity');
-              player.style.removeProperty('background');
-            }
+            if (hiding) restoreVideo(video);
+            player.style.removeProperty('background');
             if (wasMuted !== null) {
               video.muted = wasMuted;
               wasMuted = null;
@@ -784,19 +797,9 @@ enum Scripts {
               var pr = m.play();
               if (pr && pr.catch) pr.catch(function(){});
             }
-            // Second-stage kick: re-seek to the same position once
-            // per stall episode so the player re-requests segments.
-            // Skipped for live / unknown duration and near the end.
-            if (stuckFor > kickAfter + 6000 &&
-                now - m.__noiselessStallSeeked > 30000 &&
-                isFinite(m.duration) && m.duration > 0 &&
-                m.currentTime > 1 && m.currentTime < m.duration - 2 &&
-                !m.seeking) {
-              m.__noiselessStallSeeked = now;
-              try { m.currentTime = m.currentTime; } catch(e) {}
-              var pr2 = m.play();
-              if (pr2 && pr2.catch) pr2.catch(function(){});
-            }
+            // No same-position re-seek: on MSE players (YouTube)
+            // it triggers rebuffering and can manufacture the
+            // endless-loading loop it was meant to cure.
             if ((stuckFor > reportAfter || errorStuck) &&
                 now - m.__noiselessStallReported > 90000) {
               m.__noiselessStallReported = now;
@@ -964,12 +967,10 @@ enum Scripts {
             'html.noiseless-split .html5-video-player,',
             'html.noiseless-split #movie_player',
             '{max-height:var(--nl-vh,100vh) !important;}',
-            'html.noiseless-split video',
-            '{max-width:100% !important;',
-            'max-height:var(--nl-vh,100vh) !important;',
-            'object-fit:contain !important;}',
-            'html.noiseless-split .html5-video-player video',
-            '{max-height:min(100%,var(--nl-vh,100vh)) !important;}',
+            // NOTE: no max-height/object-fit forced on the video
+            // element itself (build-20): YouTube sizes its click
+            // layers from the video box, and forcing it desynced
+            // tap targets from the picture. Player cap only.
             // Fake fullscreen box: class-level backstop in case the
             // player rewrites the element's inline style or class.
             '.noiseless-fake-fs-el{position:fixed !important;',
@@ -1368,6 +1369,9 @@ enum Scripts {
         if (v && v !== el && savedVideoStyle !== undefined) {
           if (savedVideoStyle === null) v.removeAttribute('style');
           else v.setAttribute('style', savedVideoStyle);
+          // Never resurrect an ad-blackout opacity saved before
+          // entering fake fullscreen (audio-only black video).
+          v.style.removeProperty('opacity');
         }
         savedStyle = null;
         savedVideoStyle = undefined;
@@ -1660,7 +1664,8 @@ enum Scripts {
                     crossBlank = !!h && h !== location.hostname;
                   } catch(err) {}
                 }
-                if (big && positioned && empty && isTransparentEl(node) &&
+                var selfProtected = /^(VIDEO|AUDIO|IMG|CANVAS|BUTTON|INPUT|SELECT|TEXTAREA|FORM|IFRAME)$/.test(node.tagName);
+                if (!selfProtected && big && positioned && empty && isTransparentEl(node) &&
                     !node.querySelector('video, input, form, .g-recaptcha, .h-captcha, .cf-turnstile')) {
                   e.preventDefault();
                   e.stopPropagation();
