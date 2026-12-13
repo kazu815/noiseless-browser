@@ -263,10 +263,10 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: Coordinate conversion (screen <-> content)
 
-    private var center: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
+    private var canvasCenter: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
 
     private func contentPoint(fromScreen point: CGPoint) -> CGPoint {
-        let c = center
+        let c = canvasCenter
         return CGPoint(
             x: c.x + (point.x - c.x - imageOffset.x) / imageScale,
             y: c.y + (point.y - c.y - imageOffset.y) / imageScale
@@ -377,7 +377,7 @@ final class ClassroomCanvasView: UIView, UIGestureRecognizerDelegate {
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         guard gesture.state == .changed else { return }
         let anchor = gesture.location(in: self)
-        let c = center
+        let c = canvasCenter
         let oldScale = imageScale
         let newScale = min(max(oldScale * gesture.scale, 0.2), 8)
         gesture.scale = 1
