@@ -1,6 +1,8 @@
 import SwiftUI
 import WebKit
 import Combine
+import UIKit
+import ObjectiveC
 
 enum SheetKind: String, Identifiable {
     case menu, settings, history, bookmarks, translate, find

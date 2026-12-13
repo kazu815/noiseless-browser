@@ -652,15 +652,15 @@ final class BrowserStore: ObservableObject {
     private func recordHistory(url: String, title: String) {
         DispatchQueue.main.async { [weak self] in
             guard let strongSelf = self else { return }
-            self.history.removeAll(where: { $0.url == url })
-            self.history.insert(
+            strongSelf.history.removeAll(where: { $0.url == url })
+            strongSelf.history.insert(
                 HistoryEntry(title: title.isEmpty ? url : title, url: url, date: Date()),
                 at: 0
             )
-            if self.history.count > 300 {
-                self.history = Array(self.history.prefix(300))
+            if strongSelf.history.count > 300 {
+                strongSelf.history = Array(strongSelf.history.prefix(300))
             }
-            self.savePersisted()
+            strongSelf.savePersisted()
         }
     }
 
