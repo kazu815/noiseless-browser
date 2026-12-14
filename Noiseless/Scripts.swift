@@ -108,7 +108,7 @@ enum Scripts {
       // are removed and the hijacked click swallowed, so it cannot
       // navigate this pane to the ad. The user's next tap then lands
       // on the real control underneath.
-      var isYouTube = /(^|\.)youtube\.com$/.test(location.hostname);
+      var isYouTube = /(^|\\.)youtube\\.com$/.test(location.hostname);
       ['click', 'auxclick'].forEach(function(type) {
         document.addEventListener(type, function(e) {
           try {
